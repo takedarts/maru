@@ -1,12 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
-#include <mutex>
 
 namespace deepgo {
 
 /**
  * Class managing MCTS evaluations and predicted score differences.
+ * Accessed by many threads during search, so it is updated and read without locks.
  */
 class MctsValue {
  public:
@@ -57,24 +58,16 @@ class MctsValue {
 
  private:
   /**
-   * Mutex for synchronization.
+   * Packed value of the evaluation count (upper 32 bits) and the value sum (lower 32 bits).
+   * Kept in one variable so the two values used for the average are updated together.
    */
-  std::mutex _mutex;
-
-  /**
-   * Sum of evaluation values.
-   */
-  float _value;
+  std::atomic<uint64_t> _state;
 
   /**
    * Sum of predicted score differences.
+   * Updated separately from the count, so averages during search may be off by one update.
    */
-  float _score;
-
-  /**
-   * Number of evaluations.
-   */
-  int32_t _count;
+  std::atomic<float> _score;
 };
 
 }  // namespace deepgo

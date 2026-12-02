@@ -14,8 +14,7 @@ namespace deepgo {
  */
 InferenceHash::InferenceHash(
     const Board* board, int32_t color, float komi, int32_t rule, bool superko)
-    : _boardHash(board),
-      _color(color),
+    : _boardHash(board, color),
       _koIndex(-1),
       _komi(static_cast<int32_t>(komi * color / 10.0f * MODEL_VALUE_SCALE)),
       _rule(rule),
@@ -40,10 +39,6 @@ bool InferenceHash::operator<(const InferenceHash& other) const {
 
   if (other._boardHash < _boardHash) {
     return false;
-  }
-
-  if (_color != other._color) {
-    return _color < other._color;
   }
 
   if (_koIndex != other._koIndex) {

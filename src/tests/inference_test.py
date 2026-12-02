@@ -5,9 +5,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import List
 
 import numpy as np
-import torch
 
 from deepgo.board import Board
 from deepgo.config import (
@@ -16,7 +16,8 @@ from deepgo.config import (
 )
 from deepgo.native import NativeInferenceModel
 from deepgo.processor import Processor
-from tests.support import ProbeModel, save_search_model, unpack
+from tests.support import (ProbeModel, save_exported_model, save_search_model,
+                           save_test_package, unpack)
 
 
 class InferenceTest(unittest.TestCase):
@@ -50,15 +51,43 @@ class InferenceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             for offset in offsets:
                 with self.subTest(offset=offset):
-                    path = Path(temporary) / f'probe-{offset}.pt'
-                    model = ProbeModel(offset).eval()
-                    torch.jit.trace(model, torch.tensor(expanded[:1])).save(str(path))
+                    # Compile a fixed batch of 4 so the 6 inputs are split and padded.
+                    path = save_test_package(
+                        Path(temporary) / f'probe-{offset}.pt2', ProbeModel(offset))
                     expected = expanded[:, offset:offset + MODEL_OUTPUT_SIZE]
                     native = NativeInferenceModel(str(path), -1, False, True)
+                    self.assertEqual(native.get_batch_size(), 4)
                     np.testing.assert_allclose(native.forward(packed), expected, atol=1e-6)
                     processor = Processor(
                         path, [-1], batch_size=4, deterministic=True, threads_per_gpu=1)
                     np.testing.assert_allclose(processor.execute(packed), expected, atol=1e-6)
+
+    def test_exported_program(self) -> None:
+        '''Compile an ExportedProgram on load and reuse the compile cache; return None.
+        Returns:
+            None: No return value.
+        '''
+        with tempfile.TemporaryDirectory() as temporary:
+            # Load an ExportedProgram without the cache, then twice with a temporary cache.
+            path = Path(temporary) / 'probe.ep'
+            save_exported_model(path, ProbeModel(0))
+            packed = np.stack([Board(9, 9).get_inputs(COLOR_BLACK, 6.5, RULE_CH, False)])
+            expected = unpack(packed)[:, :MODEL_OUTPUT_SIZE]
+            cache = Path(temporary) / 'cache'
+            compile_caches: List[bool | Path] = [False, cache, cache]
+            for compile_cache in compile_caches:
+                processor = Processor(
+                    path, [-1], batch_size=2, threads_per_gpu=1, compile_cache=compile_cache)
+                self.assertEqual(processor.metadata['backend'], 'aoti')
+                self.assertEqual(processor.batch_size, 2)
+                np.testing.assert_allclose(processor.execute(packed), expected, atol=1e-6)
+            self.assertEqual(len(list(cache.glob('*.pt2'))), 1)
+
+            # Files that are neither an ExportedProgram nor a PT2 package are rejected.
+            invalid = Path(temporary) / 'invalid.pt'
+            invalid.write_bytes(b'not a model')
+            with self.assertRaises(ValueError):
+                Processor(invalid, [-1], compile_cache=False)
 
     def test_search_and_gtp(self) -> None:
         '''Run native lifecycle and GTP checks with a process timeout; return None.
@@ -66,8 +95,8 @@ class InferenceTest(unittest.TestCase):
             None: No return value.
         '''
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / 'search.pt'
-            save_search_model(path)
+            # Use a compiled package so run.py does not write to the user's compile cache.
+            path = save_search_model(Path(temporary) / 'search.pt2')
             # A native deadlock or crash must fail instead of blocking the test suite.
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name('search_worker.py')), str(path)],
@@ -98,7 +127,7 @@ class CommandLineTest(unittest.TestCase):
         from run import parse_args
 
         with patch.object(sys, 'argv', [
-            'run.py', 'model.pt', '--gpus=-1', '--visits', '100', '--max-visits', '20',
+            'run.py', 'model.pt2', '--gpus=-1', '--visits', '100', '--max-visits', '20',
             '--pucb-min-visits-rate', '0.25',
         ]):
             args = parse_args()
@@ -108,8 +137,26 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(args.pucb_min_visits_rate, 0.25)
         self.assertEqual(args.gpus, [-1])
 
+    def test_adjusted_search_options(self) -> None:
+        '''Clamp adjustable search arguments to their lower bounds; return None.
+        Returns:
+            None: No return value.
+        '''
+        from unittest.mock import patch
+        from run import parse_args
+
+        with patch.object(sys, 'argv', [
+            'run.py', 'model.pt2', '--gpus=-1', '--visits', '-1', '--max-visits', '0',
+            '--pucb-min-visits-rate', '-0.1', '--pass-threshold', '0.1',
+        ]):
+            args = parse_args()
+        self.assertEqual(args.visits, 0)
+        self.assertEqual(args.max_visits, 1)
+        self.assertEqual(args.pucb_min_visits_rate, 0.0)
+        self.assertEqual(args.pass_threshold, 0.1)
+
     def test_invalid_search_options(self) -> None:
-        '''Reject removed or invalid search arguments; return None.
+        '''Reject removed or unrepresentable search arguments; return None.
         Returns:
             None: No return value.
         '''
@@ -117,9 +164,11 @@ class CommandLineTest(unittest.TestCase):
         from unittest.mock import patch
         from run import parse_args
 
-        for option, value in [('--playouts', '1'), ('--visits', '-1'),
-                              ('--max-visits', '0'), ('--pucb-min-visits-rate', '-0.1')]:
+        for option, value in [('--playouts', '1'), ('--visits', '2147483648'),
+                              ('--max-visits', '-2147483649'),
+                              ('--pucb-min-visits-rate', 'nan'), ('--komi', 'inf')]:
             with self.subTest(option=option), \
-                    patch.object(sys, 'argv', ['run.py', 'model.pt', option, value]), \
+                    patch.object(sys, 'argv',
+                                 ['run.py', 'model.pt2', '--gpus=-1', option, value]), \
                     patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit):
                 parse_args()

@@ -6,16 +6,20 @@ cimport numpy as np
 from libc.stdint cimport int32_t
 from libcpp cimport bool
 from libcpp.vector cimport vector
+from pyx.board cimport Board
 from pyx.candidate cimport Candidate
 from pyx.move cimport Move
 from pyx.player cimport Player
 
-from deepgo.config import MODEL_BOARD_SIZE, MODEL_TERRITORY_NUM
+from deepgo.config import COLOR_BLACK, COLOR_EMPTY, MODEL_BOARD_SIZE, MODEL_TERRITORY_NUM
 
 
 cdef class NativePlayer:
-    '''Expose native MCTS search to Python.'''
+    '''Class that manages the game state and decides moves as a player.
+    Ensures the InferenceProcessor is not released before the Player object.
+    '''
     cdef Player* player
+    cdef NativeInferenceProcessor _processor # type: ignore
     cdef int width
     cdef int height
 
@@ -33,24 +37,40 @@ cdef class NativePlayer:
         pucb_constant_base: float,
         pucb_min_visits_rate: float,
     )->None:
-        '''Initialize the player object.
+        '''Initializes the player object.
         Args:
             processor (NativeInferenceProcessor): Inference processor object
-            threads (int): Number of threads
-            max_visits (int): Maximum number of visits
-            width (int): Board width
-            height (int): Board height
-            komi (float): Komi points
-            rule (int): Rule for determining the winner
-            superko (bool): True to apply superko rule
-            pucb_constant_init (float): Initial value applied to PUCB upper confidence bound
-            pucb_constant_base (float): Base value applied to PUCB upper confidence bound
-            pucb_min_visits_rate (float): Minimum child visit ratio prioritized by PUCB
+            threads (int): Number of threads (less than 1 becomes 1)
+            max_visits (int): Maximum number of visits (less than 1 becomes 1)
+            width (int): Width of the board
+            height (int): Height of the board
+            komi (float): Komi value
+            rule (int): Win/loss determination rule
+            superko (bool): True to avoid repeated positions in the engine's own move choice
+            pucb_constant_init (float): Finite initial PUCB constant (negative becomes 0)
+            pucb_constant_base (float): Finite PUCB constant base (0 or less becomes 1)
+            pucb_min_visits_rate (float): Finite minimum visits rate (negative becomes 0)
         '''
+        # Reject implicit integer conversion and non-finite values even for direct native use
+        threads = normalize_int('threads', threads, 1)
+        max_visits = normalize_int('max_visits', max_visits, 1)
+        validate_game_settings(width, height, komi, rule)
+        pucb_constant_init = normalize_float('pucb_constant_init', pucb_constant_init)
+        pucb_constant_base = normalize_pucb_base(pucb_constant_base)
+        pucb_min_visits_rate = normalize_float('pucb_min_visits_rate', pucb_min_visits_rate)
+        if processor is None:
+            raise ValueError('processor must not be None.')
+
+        # Keep a reference until the C++ Player object is destroyed
+        self._processor = processor
+
+        # Create the C++ Player object
         self.player = new Player(
             processor.processor, threads, max_visits,
             width, height, komi, rule, superko,
             pucb_constant_init, pucb_constant_base, pucb_min_visits_rate)
+
+        # Store the width and height of the board
         self.width = width
         self.height = height
 
@@ -58,20 +78,69 @@ cdef class NativePlayer:
         '''Release the native object; return None.'''
         del self.player
 
-    def initialize(self) -> None:
-        '''Reset the game state to the initial state.'''
-        self.player.initialize()
+    def initialize(
+        self,
+        board: NativeBoard = None, # type: ignore
+        color: int = COLOR_BLACK,
+    ) -> None:
+        '''Resets the game and search state to the specified initial position.
+
+        Args:
+            board (NativeBoard | None): Initial board to copy from; an empty board if None
+            color (int): Color of the initial turn
+        Returns:
+            None: No return value
+        Raises:
+            ValueError: If the board size or the turn color is invalid
+        '''
+        cdef const Board* initial_board = NULL
+        cdef int32_t initial_color = color
+
+        # Get a reference to the initial board if specified
+        if board is not None:
+            initial_board = board.board
+
+        # Release the GIL while waiting for the search to stop; keep the board during the call
+        with nogil:
+            self.player.initialize(initial_board, initial_color)
 
     def play(self, pos: Tuple[int, int], color: int) -> None:
-        '''Play a stone at the specified coordinate.
+        '''Plays a stone at the specified position.
+
+        superko applies to the engine's own move choice. This method does not reject moves
+        by superko; the caller is responsible for that. Board legality checks are kept.
+        Moves are stored in the history and later move choices avoid repeats if superko=True.
+
         Args:
-            pos (Tuple[int, int]): Coordinate to play the stone
+            pos (Tuple[int, int]): Position to play
             color (int): Stone color
+        Returns:
+            None: No return value
         '''
+        # Check the external color before converting it to a narrow integer
+        if color not in (-1, 1):
+            raise ValueError('Move color is invalid.')
         cdef Move move = Move(pos[0], pos[1], color)
 
         with nogil:
             self.player.play(move)
+
+    def is_repeated_board(self, board: NativeBoard) -> bool: # type: ignore
+        '''Checks whether the arrangement appears in the current position or the game history.
+
+        Args:
+            board (NativeBoard): Board to compare
+        Returns:
+            bool: True if a position with the same arrangement exists, regardless of superko or turn
+        Raises:
+            TypeError: If something other than a NativeBoard is given
+        '''
+        cdef bool repeated
+
+        # Release the GIL while waiting for the lock; keep the board during the call
+        with nogil:
+            repeated = self.player.isRepeatedBoard(board.board)
+        return repeated
 
     def get_captured(self, color: int) -> int:
         '''Get the number of captured stones of the specified color.
@@ -127,22 +196,27 @@ cdef class NativePlayer:
         candidate_width: int,
         temperature: float,
         noise: float,
+        color: int | None = None,
     ) -> None:
-        '''Start the evaluation.
+        '''Starts the evaluation.
         Args:
-            equally (bool): True to equalize the number of search visits
-            candidate_width (int): Search width for candidate moves
-            temperature (float): Temperature parameter for search
-            noise (float): Strength of Gumbel noise for search
+            equally (bool): True to distribute visits equally
+            candidate_width (int): Search width of candidate moves
+            temperature (float): Temperature parameter of the search
+            noise (float): Strength of the Gumbel noise in the search
+            color (int | None): Color to search (the current turn if None)
+        Returns:
+            None: No return value
         '''
         cdef bool equally_bool = equally
         cdef int32_t candidate_width_int = candidate_width
         cdef float temperature_float = temperature
         cdef float noise_float = noise
+        cdef int32_t color_int = COLOR_EMPTY if color is None else color
 
         with nogil:
             self.player.startEvaluation(
-                equally_bool, candidate_width_int, temperature_float, noise_float)
+                color_int, equally_bool, candidate_width_int, temperature_float, noise_float)
 
     def wait_evaluation(
         self,
@@ -254,7 +328,7 @@ cdef class NativePlayer:
 
         return score
 
-    def copy_board_to(self, NativeBoard board) -> None:
+    def copy_board_to(self, NativeBoard board) -> None: # type: ignore
         '''Copy the board state to the specified board object.
         Args:
             board (NativeBoard): Destination board

@@ -1,6 +1,9 @@
 #include "InferenceExecutor.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 
 #include "Config.h"
@@ -26,32 +29,6 @@ static int32_t getPolicyIndex(const Board* board, int32_t x, int32_t y) {
 }
 
 /**
- * Fill unused entries of a fixed-size batch with the last valid input.
- * @param inputBuffer Model input buffer
- * @param size Number of valid inputs
- * @param batchSize Fixed batch size
- */
-static void padInputBuffer(
-    std::vector<int32_t>& inputBuffer, int32_t size, int32_t batchSize) {
-  // Return if there are no unused entries
-  if (size <= 0 || size >= batchSize) {
-    return;
-  }
-
-  // Copy the last input into unused entries
-  const int32_t* last_input =
-      inputBuffer.data() + (size - 1) * MODEL_INPUT_PACK_SIZE;
-
-  for (int32_t i = size; i < batchSize; i++) {
-    int32_t* padded_input =
-        inputBuffer.data() + i * MODEL_INPUT_PACK_SIZE;
-
-    std::copy(
-        last_input, last_input + MODEL_INPUT_PACK_SIZE, padded_input);
-  }
-}
-
-/**
  * Creates an inference executor object.
  * @param processor Inference management object
  * @param file Model file
@@ -64,39 +41,113 @@ static void padInputBuffer(
 InferenceExecutor::InferenceExecutor(
     InferenceProcessor* processor, std::string file, int32_t gpu, bool fp16,
     bool deterministic, int32_t batchSize, int32_t threads)
-    : _mutex(),
-      _processor(processor),
+    : _processor(processor),
       _model(nullptr),
-      _file(file),
-      _gpu(gpu),
-      _fp16(fp16),
-      _deterministic(deterministic),
-      _batchSize(batchSize),
+      _device(at::kCPU),
+      _terminated(false),
+      _batchSize(std::max(batchSize, 1)),
+      _turnMutex(),
       _threads(),
-      _batchFillRates(threads) {
-  for (int32_t i = 0; i < threads; i++) {
-    _threads.emplace_back(&InferenceExecutor::_run, this, i);
+      _batchFillRates(std::max(threads, 1)),
+      _inputBuffers(),
+      _outputBuffers() {
+  // Ensure the processor that shares the inference queue is specified
+  if (processor == nullptr) {
+    throw std::invalid_argument("processor must not be null.");
+  }
+
+  // Use the larger of the input and output sizes to check the buffer size range
+  const int32_t buffer_width = std::max(MODEL_INPUT_PACK_SIZE, MODEL_OUTPUT_SIZE);
+
+  // Ensure the buffer size multiplied by the batch size fits in a 32-bit integer
+  if (_batchSize > std::numeric_limits<int32_t>::max() / buffer_width) {
+    throw std::invalid_argument("batch_size is too large for inference buffers.");
+  }
+
+  // Validate the specified device and determine the execution target
+  _device = InferenceModel::getDevice(gpu);
+
+  // Set the device for this scope and restore the original one on exit
+  torch::DeviceGuard device_guard(_device);
+
+  // Load the model before starting workers and propagate exceptions on failure
+  _model = std::make_unique<InferenceModel>(file, gpu, fp16, deterministic);
+
+  // Ensure the worker buffers match the fixed batch size of the model
+  if (_model->getBatchSize() != _batchSize) {
+    throw std::invalid_argument(
+        "batch_size does not match the fixed batch size of the model (" +
+        std::to_string(_model->getBatchSize()) + ").");
+  }
+
+  // Adjust the thread count so that at least one inference worker exists
+  const int32_t thread_size = std::max(threads, 1);
+
+  // Reserve storage for the threads and the per-worker buffers
+  _threads.reserve(thread_size);
+  _inputBuffers.resize(thread_size);
+  _outputBuffers.resize(thread_size);
+
+  // Initialize all I/O buffers and fill rates used by workers before starting them
+  for (int32_t i = 0; i < thread_size; i++) {
+    _inputBuffers[i].resize(_batchSize * MODEL_INPUT_PACK_SIZE);
+    _outputBuffers[i].resize(_batchSize * MODEL_OUTPUT_SIZE);
     _batchFillRates[i].store(0.0f, std::memory_order_relaxed);
+  }
+
+  // Run an initial inference on a small valid board to detect model issues before searching
+  Board initial_board(2, 2);
+
+  // Create inputs for an empty board, black to play, komi 0 for the initial inference
+  initial_board.getInputs(_inputBuffers[0].data(), COLOR_BLACK, 0.0f, RULE_CH, false);
+
+  // Run the initial inference on one input (the model pads the fixed batch with it)
+  _model->forward(_inputBuffers[0].data(), _outputBuffers[0].data(), 1);
+
+  // Reject models whose initial output contains NaN or infinity before searching
+  for (int32_t i = 0; i < MODEL_OUTPUT_SIZE; i++) {
+    if (!std::isfinite(_outputBuffers[0][i])) {
+      throw std::invalid_argument("Initial model output must be finite.");
+    }
+  }
+
+  try {
+    // Start the workers after the model and the shared state are ready
+    for (int32_t i = 0; i < thread_size; i++) {
+      _threads.emplace_back(&InferenceExecutor::_run, this, i);
+    }
+  } catch (...) {
+    // Set the termination request of this executor in sync with the started workers
+    {
+      std::lock_guard<std::mutex> lock(_processor->_queueMutex);
+      _terminated = true;
+    }
+
+    // Wake workers waiting on the inference queue so they see the termination request
+    _processor->_queueCondition.notify_all();
+
+    // Join all started workers before reporting the construction failure
+    for (auto& thread : _threads) {
+      thread.join();
+    }
+
+    // Rethrow the cause of the thread start failure as is
+    throw;
   }
 }
 
 /**
- * Destroys the inference executor object.
+ * Destroys the inference executor.
  */
 InferenceExecutor::~InferenceExecutor() {
-  // Waits for threads to finish
+  // Stop this executor's workers before destroying the model and the buffers
+  {
+    std::lock_guard<std::mutex> lock(_processor->_queueMutex);
+    _terminated = true;
+  }
+  _processor->_queueCondition.notify_all();
   for (auto& thread : _threads) {
     thread.join();
-  }
-
-  // Destroys the inference model object
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-
-    if (_model != nullptr) {
-      delete _model;
-      _model = nullptr;
-    }
   }
 }
 
@@ -107,44 +158,10 @@ InferenceExecutor::~InferenceExecutor() {
  * @param size Number of data samples to evaluate
  */
 void InferenceExecutor::execute(int32_t* inputs, float* outputs, int32_t size) {
-  // Sets the device to use
-  torch::DeviceGuard device_guard(InferenceModel::getDevice(_gpu));
-
-  // Gets the model object
-  // Creates the model object if it has not been created
-  InferenceModel* model = nullptr;
-
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-
-    // The model is lazily loaded on the first execution and shared for subsequent inference
-    if (_model == nullptr) {
-      _model = new InferenceModel(_file, _gpu, _fp16, _deterministic);
-    }
-
-    model = _model;
-  }
-
-  // When running on non-CPU devices, executes inference with the specified batch size
-  if (!_model->isCpu()) {
-    std::vector<int32_t> input_buffer(_batchSize * MODEL_INPUT_PACK_SIZE);
-    std::vector<float> output_buffer(_batchSize * MODEL_OUTPUT_SIZE);
-
-    for (int32_t i = 0; i < size; i += _batchSize) {
-      int32_t batch_size = std::min(_batchSize, size - i);
-      int32_t* inputs_begin = inputs + (i * MODEL_INPUT_PACK_SIZE);
-      int32_t inputs_size = batch_size * MODEL_INPUT_PACK_SIZE;
-      float* outputs_begin = outputs + (i * MODEL_OUTPUT_SIZE);
-      int32_t outputs_size = batch_size * MODEL_OUTPUT_SIZE;
-
-      std::copy(inputs_begin, inputs_begin + inputs_size, input_buffer.data());
-      padInputBuffer(input_buffer, batch_size, _batchSize);
-      model->forward(input_buffer.data(), output_buffer.data(), _batchSize);
-      std::copy(output_buffer.data(), output_buffer.data() + outputs_size, outputs_begin);
-    }
-  } else {
-    model->forward(inputs, outputs, size);
-  }
+  // Use the device and model validated at construction
+  // The model splits inputs into fixed batches and pads missing rows
+  torch::DeviceGuard device_guard(_device);
+  _model->forward(inputs, outputs, size);
 }
 
 /**
@@ -152,84 +169,80 @@ void InferenceExecutor::execute(int32_t* inputs, float* outputs, int32_t size) {
  * @param threadIndex Thread index
  */
 void InferenceExecutor::_run(int32_t threadIndex) {
-  // Sets the device to use
-  torch::DeviceGuard device_guard(InferenceModel::getDevice(_gpu));
+  // Use the device and per-worker buffers validated and allocated at construction
+  torch::DeviceGuard device_guard(_device);
+  auto& input_buffer = _inputBuffers[threadIndex];
+  auto& output_buffer = _outputBuffers[threadIndex];
 
-  // Creates buffers for input data, mask data, and output data
-  std::vector<int32_t> input_buffer(_batchSize * MODEL_INPUT_PACK_SIZE);
-  std::vector<float> output_buffer(_batchSize * MODEL_OUTPUT_SIZE);
+  // Allocate the batch storage once per thread and reuse it
+  std::vector<InferenceRequest> batch;
 
-  // Creates the model object if it has not been created
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
+  batch.reserve(_batchSize);
 
-    if (_model == nullptr) {
-      _model = new InferenceModel(_file, _gpu, _fp16, _deterministic);
-    }
-  }
-
-  // Repeatedly fetches inference requests from the queue, creates a batch,
-  // executes inference, and applies results to nodes
+  // After acquiring the right to run on this device, build a batch from the queue,
+  // run inference and apply the results to the nodes, repeatedly
   while (true) {
-    // Fetches inference requests from the queue and creates a batch
-    std::vector<std::pair<MctsNode*, InferenceExecutorCallback>> batch;
+    // Discard the previous batch
+    batch.clear();
+
+    // Actual number of inputs (the model pads the remaining rows of the fixed batch)
+    int32_t input_size = 0;
 
     {
+      // Acquire the right to run the next inference on this device
+      // Requests stay in the queue while waiting for the right to run
+      std::unique_lock<std::mutex> turn_lock(_turnMutex);
+
+      {
       // Acquires a lock for synchronization
-      std::unique_lock<std::mutex> lock(_processor->_queueMutex);
+        std::unique_lock<std::mutex> lock(_processor->_queueMutex);
 
       // Waits if there are no pending inference requests
       // [Stop] Ends waiting if a stop request exists and the queue is empty
       // [Inference] Ends waiting if there are pending inference requests
-      _processor->_queueCondition.wait(lock, [this] {
-        if (_processor->_terminated && _processor->_queue.empty()) {
-          return true;
-        } else if (!_processor->_queue.empty()) {
-          return true;
-        } else {
-          return false;
-        }
-      });
+        _processor->_queueCondition.wait(lock, [this] {
+          if (_terminated || (_processor->_terminated && _processor->_queue.empty())) {
+            return true;
+          } else if (!_processor->_queue.empty()) {
+            return true;
+          } else {
+            return false;
+          }
+        });
 
       // Breaks out of the loop if inference should be terminated
-      if (_processor->_terminated && _processor->_queue.empty()) {
-        break;
+        if (_terminated || (_processor->_terminated && _processor->_queue.empty())) {
+          break;
+        }
+
+        // Take up to the batch size of requests from the queue to build a batch
+        while (!_processor->_queue.empty() &&
+               batch.size() < static_cast<size_t>(_batchSize)) {
+          batch.push_back(std::move(_processor->_queue.front()));
+          _processor->_queue.pop();
+        }
+
+        // Wake one thread holding the right on another device only if requests remain
+        // Do not notify when the queue is empty because there is nothing to process
+        if (!_processor->_queue.empty()) {
+          _processor->_queueCondition.notify_one();
+        }
       }
 
-      // Pops up to the maximum batch size from the queue to form an inference batch
-      while (!_processor->_queue.empty() && batch.size() < static_cast<size_t>(_batchSize)) {
-        batch.push_back(_processor->_queue.front());
-        _processor->_queue.pop();
+      // Copy the model inputs created at registration into the input buffer
+      for (size_t i = 0; i < batch.size(); i++) {
+        std::copy(
+            batch[i].inputs.begin(), batch[i].inputs.end(),
+            input_buffer.data() + (i * MODEL_INPUT_PACK_SIZE));
       }
 
-      // Notifies other threads that the queue state has changed
-      _processor->_queueCondition.notify_all();
+      // Run inference and release the right only after the outputs are retrieved
+      input_size = static_cast<int32_t>(batch.size());
+      _model->forward(input_buffer.data(), output_buffer.data(), input_size);
     }
-
-    // Initializes the input data buffer
-    std::fill(input_buffer.begin(), input_buffer.end(), 0);
-
-    // Converts each node's board state to model input
-    for (size_t i = 0; i < batch.size(); i++) {
-      MctsNode* node = batch[i].first;
-      int32_t* inputs = input_buffer.data() + (i * MODEL_INPUT_PACK_SIZE);
-      int32_t color = node->getNextColor();
-      Board board(node->getBoard());
-
-      board.getInputs(inputs, color, node->getKomi(), node->getRule(), node->getSuperko());
-    }
-
-    // On non-CPU devices, fill unused batch entries with the last input
-    int32_t input_size = static_cast<int32_t>(batch.size());
-    int32_t batch_size = (_model->isCpu()) ? input_size : _batchSize;
-
-    padInputBuffer(input_buffer, input_size, batch_size);
-
-    // Use the actual input count on CPU and a fixed batch size on other devices
-    _model->forward(input_buffer.data(), output_buffer.data(), batch_size);
 
     // Calculates and stores the ratio of inference requests in the batch
-    float fill_rate = static_cast<float>(batch.size()) / static_cast<float>(batch_size);
+    float fill_rate = static_cast<float>(input_size) / static_cast<float>(_batchSize);
     float old_fill_rate = _batchFillRates[threadIndex].load(std::memory_order_relaxed);
     float new_fill_rate = old_fill_rate * 0.99f + fill_rate * 0.01f;
 
@@ -238,9 +251,11 @@ void InferenceExecutor::_run(int32_t threadIndex) {
     // Applies inference results to nodes and invokes the callback functions
     for (size_t i = 0; i < batch.size(); i++) {
       float* outputs = output_buffer.data() + (i * MODEL_OUTPUT_SIZE);
-      MctsNode* node = batch[i].first;
-      InferenceExecutorCallback callback = batch[i].second;
-      Board board(node->getBoard());
+      MctsNode* node = batch[i].node;
+      const InferenceExecutorCallback& callback = batch[i].callback;
+
+      // Reference the node's board without copying since it does not change after creation
+      const Board& board = node->getBoard();
       int32_t color = node->getNextColor();
       int32_t width = board.getWidth();
       int32_t height = board.getHeight();

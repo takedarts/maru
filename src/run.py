@@ -13,12 +13,13 @@ from deepgo.gpu import get_default_gpus
 from deepgo.gtp import GTPEngine
 from deepgo.log import start_logging
 from deepgo.processor import Processor
+from deepgo.validation import normalize_options
 
 
 def parse_args() -> argparse.Namespace:
-    '''Parse command-line options.
+    '''Parses command-line options and adjusts and validates the settings.
     Returns:
-        argparse.Namespace: Result of the operation.
+        argparse.Namespace: Adjusted and validated startup settings
     '''
     parser = argparse.ArgumentParser(description='Run with GTP mode.')
     parser.add_argument(
@@ -79,6 +80,10 @@ def parse_args() -> argparse.Namespace:
         '--min-turn', type=int, default=100,
         help='Minimum number of resign turns (default: 100)')
     parser.add_argument(
+        '--pass-threshold', type=float, default=0.05,
+        help='Maximum win rate difference to pass after opponent pass in JP rule '
+             '(default: 0.05)')
+    parser.add_argument(
         '--initial-turn', type=int, default=4,
         help='Number of turns to move randomly (default: 4)')
     parser.add_argument(
@@ -117,17 +122,12 @@ def parse_args() -> argparse.Namespace:
 
     args = parser.parse_args()
 
-    # Validate the requested visit counts
-    if args.visits < 0:
-        parser.error('--visits must be greater than or equal to 0')
-
-    if args.max_visits <= 0:
-        parser.error('--max-visits must be greater than 0')
-
-    if args.pucb_min_visits_rate < 0:
-        parser.error('--pucb-min-visits-rate must be greater than or equal to 0')
-
     args.gpus, args.fp16 = get_default_gpus(args.gpus, args.fp16)
+    try:
+        # Accept startup settings that can be adjusted and reject only unrepresentable ones
+        normalize_options(args)
+    except ValueError as error:
+        parser.error(str(error))
 
     if args.cache_size is None:
         args.cache_size = args.visits
@@ -192,6 +192,7 @@ def main() -> None:
         resign_threshold=args.resign,
         resign_score=args.min_score,
         resign_turn=args.min_turn,
+        pass_threshold=args.pass_threshold,
         initial_turn=args.initial_turn,
         client_name=args.client_name,
         client_version=args.client_version,

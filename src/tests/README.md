@@ -8,11 +8,14 @@ PYTHONPATH=src python -m unittest discover -s src/tests -p '*_test.py' -v
 MYPYPATH=src python -m mypy --explicit-package-bases src
 ```
 
-The tests require NumPy and CPU PyTorch. Install `mypy` separately for type checks.
-No trained model or GPU is required. `support.py` generates small TorchScript models
-in temporary directories. Inference checks cover all 11,936 decoded input values.
+The tests require NumPy, CPU PyTorch and a C++ compiler for AOTInductor.
+Install `mypy` separately for type checks.
+No trained model or GPU is required. `support.py` exports small models as ExportedPrograms
+and compiles them into CPU PT2 packages in temporary directories.
+Inference checks cover all 11,936 decoded input values with fixed-batch splitting and padding.
+The compile cache is only written to temporary directories.
 Native search and GTP run in subprocesses with timeouts to expose hangs and crashes.
-TensorRT tests mock the backend to check GPU selection and error handling;
+TensorRT tests mock Torch-TensorRT to check GPU selection and option forwarding;
 they do not validate actual TensorRT compilation or inference.
 
 Compile and run the standalone cache test after generating `Config.h` with the build:
@@ -33,7 +36,7 @@ and cache keys for stone placement, board size, turn, ko, komi, rule, and superk
 Their comments and docstrings are translated into English. The board test uses an
 independent NumPy input decoder instead of importing DeepGo's training model code.
 The search worker adapts DeepGo's score, pass, maximum-visit, and PUCB regression cases.
-The TensorRT argument test is adapted from Gokaku with Maru's input dimensions.
+The compile tests check CPU AOTInductor packaging, its metadata, and native execution.
 
 CUDA, MPS, FP16 on accelerators, actual TensorRT execution, and trained-model playing strength
 require separate checks on suitable hardware.

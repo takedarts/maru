@@ -1,6 +1,7 @@
 #include "MctsManager.h"
 
 #include <sstream>
+#include <utility>
 
 #include "MctsNode.h"
 
@@ -14,8 +15,7 @@ MctsManager::MctsManager(const MctsParameter& parameter)
     : _mutex(),
       _parameter(parameter),
       _nodes(),
-      _poolNodes(),
-      _usedNodes() {
+      _poolNodes() {
 }
 
 /**
@@ -23,22 +23,32 @@ MctsManager::MctsManager(const MctsParameter& parameter)
  * @return Node object
  */
 MctsNode* MctsManager::createNode() {
-  std::lock_guard<std::mutex> lock(_mutex);
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
 
-  // Create a node object
-  // Reuse an unused node object if available
-  MctsNode* node;
+    // If an unused node object exists, mark it as used and reuse it
+    if (!_poolNodes.empty()) {
+      MctsNode* node = _poolNodes.back();
 
-  if (_poolNodes.empty()) {
-    _nodes.emplace_back(std::make_unique<MctsNode>(this));
-    node = _nodes.back().get();
-  } else {
-    node = _poolNodes.back();
-    _poolNodes.pop_back();
+      _poolNodes.pop_back();
+      node->_used = true;
+
+      return node;
+    }
   }
 
-  // Register as an in-use node object
-  _usedNodes.insert(node);
+  // If no unused node object exists, create a new node outside the lock
+  // Avoid blocking other threads while allocating a node and its board
+  auto new_node = std::make_unique<MctsNode>(this);
+  MctsNode* node = new_node.get();
+
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    // Register it in the list as a used node object
+    node->_used = true;
+    _nodes.push_back(std::move(new_node));
+  }
 
   // Return the node object
   return node;
@@ -51,13 +61,13 @@ MctsNode* MctsManager::createNode() {
 void MctsManager::releaseNode(MctsNode* node) {
   std::lock_guard<std::mutex> lock(_mutex);
 
-  // Do nothing if already in the unused pool
-  if (_usedNodes.find(node) == _usedNodes.end()) {
+  // Do nothing if it is already unused
+  if (!node->_used) {
     return;
   }
 
-  // Release the node object to the unused pool
-  _usedNodes.erase(node);
+  // Mark the node object as unused
+  node->_used = false;
   _poolNodes.push_back(node);
 }
 
@@ -90,7 +100,7 @@ std::string MctsManager::toString() {
   std::ostringstream ss;
 
   ss << "NodeManager: nodes=" << _nodes.size();
-  ss << "(" << _usedNodes.size() << "/" << _poolNodes.size() << ")";
+  ss << "(" << (_nodes.size() - _poolNodes.size()) << "/" << _poolNodes.size() << ")";
   ss << std::endl;
 
   return ss.str();

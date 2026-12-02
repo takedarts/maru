@@ -82,6 +82,14 @@ class MoveResult {
   bool getCapturedDirection(int32_t direction) const;
 
   /**
+   * Returns the list of directions in which stones were captured.
+   * @return Capture directions in the order up, right, down, left
+   */
+  const std::array<bool, 4>& GetCapturedDirections() const {
+    return _capturedDirections;
+  }
+
+  /**
    * Get the ko coordinate before the move.
    * @return Ko coordinate before the move
    */

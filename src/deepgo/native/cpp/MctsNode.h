@@ -28,6 +28,10 @@ class MctsManager;
  * Search node class.
  */
 class MctsNode {
+ private:
+  // Friend class so that the node manager can manage the in-use flag directly
+  friend class MctsManager;
+
  public:
   /**
    * Creates a search node object.
@@ -53,6 +57,7 @@ class MctsNode {
 
   /**
    * Applies an inference result.
+   * Without superko, a repeated arrangement and turn is a drawn leaf, except for root and passes.
    * @param result Inference result
    */
   void applyInferenceResult(const InferenceResult& result);
@@ -85,6 +90,14 @@ class MctsNode {
   void copyAppearedBoardHashes(const MctsNode* oldRootNode);
 
   /**
+   * Checks whether the arrangement appears in this node, its ancestors or past positions.
+   * @param board const Board*: Board to compare (the turn is not compared)
+   * @return bool: True if a position with the same arrangement exists
+   * @throws std::invalid_argument If the board is nullptr
+   */
+  bool isRepeatedBoard(const Board* board);
+
+  /**
    * Returns true if this node has been evaluated.
    * @return True if evaluated
    */
@@ -103,8 +116,11 @@ class MctsNode {
   float getNodeScore();
 
   /**
-   * Sets the color of the previously played stone.
+   * On a stopped root, changes the previous color and resets the search state.
+   * The board, komi, captures, consecutive passes and position history are kept.
+   * The caller invokes it only when the color changes.
    * @param color Color of the previously played stone
+   * @throws std::invalid_argument If the color is not black/white or the node is not the root
    */
   void setPreviousColor(int32_t color);
 
@@ -309,19 +325,22 @@ class MctsNode {
   bool _evaluating;
 
   /**
-   * True if already evaluated.
+   * True if evaluated.
+   * Set to true after all results are stored so it can be read without locking.
    */
-  bool _evaluated;
+  std::atomic<bool> _evaluated;
 
   /**
    * Board evaluation value.
+   * Read without locking while the parent node is searched.
    */
-  float _nodeValue;
+  std::atomic<float> _nodeValue;
 
   /**
    * Predicted score difference of the board.
+   * Read without locking.
    */
-  float _nodeScore;
+  std::atomic<float> _nodeScore;
 
   /**
    * List of next-move probabilities.
@@ -387,9 +406,31 @@ class MctsNode {
   std::set<int32_t> _waitingMoves;
 
   /**
+   * True if in use by the node manager (protected by the node manager's mutex).
+   */
+  bool _used;
+
+  /**
+   * Returns this node's PUCB priority using the common terms computed by the parent node.
+   * @param cPucb Coefficient of the PUCB exploration term
+   * @param sqrtTotalVisits Square root of the parent node's total visits
+   * @param minVisits Minimum visits (the condition holds if visits are below this value)
+   * @return Pair of whether the minimum visits condition holds and the PUCB priority
+   */
+  std::pair<bool, float> _getPriorityByPUCB(
+      float cPucb, float sqrtTotalVisits, float minVisits);
+
+  /**
    * Initializes all state except the board.
    */
   void _resetNode();
+
+  /**
+   * Resets the child nodes and search results while keeping the game state.
+   * The caller must hold _mutex and have stopped searching and updating.
+   * @return void No return value
+   */
+  void ResetSearchState();
 
   /**
    * Update this node's visit count and its parent's maximum child visit count.
@@ -404,11 +445,11 @@ class MctsNode {
   float _getChildKomi(const Move& move) const;
 
   /**
-   * Return true if the specified board violates superko.
-   * @param board Board to check
-   * @return True if the board violates superko
+   * Checks whether the arrangement and turn match this node, an ancestor or a pre-root position.
+   * @param boardHash Hash key of the arrangement and next turn to check
+   * @return True if the position is repeated
    */
-  bool _isSuperkoBoard(const Board* board) const;
+  bool _isRepeatedBoard(const BoardHash& boardHash) const;
 
   /**
    * Calculate the predicted score difference from predicted territories.

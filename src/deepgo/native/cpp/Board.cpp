@@ -7,6 +7,8 @@
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 #include "Config.h"
 #include "Constant.h"
@@ -14,6 +16,17 @@
 namespace deepgo {
 
 #define AROUNDS {-1, -_width, 1, _width}
+
+// Ensure the hash table covers all internal position indices, including the border
+static_assert(
+    std::extent_v<decltype(BOARD_HASH_VALUES), 1> >=
+        (MODEL_BOARD_SIZE + 2) * (MODEL_BOARD_SIZE + 2),
+    "BOARD_HASH_VALUES must cover all internal board indices.");
+
+// Ensure the hash table holds values for both black and white stones
+static_assert(
+    std::extent_v<decltype(BOARD_HASH_VALUES), 0> >= 2,
+    "BOARD_HASH_VALUES must have values for black and white stones.");
 
 /**
  * Sets the specified bit.
@@ -25,9 +38,9 @@ inline void setInputBit(int32_t* inputs, int32_t index, int32_t value = 1) {
 }
 
 /**
- * Create board object.
- * @param width Board width
- * @param height Board height
+ * Creates a board object.
+ * @param width Validated board width (from 2 to the model board size)
+ * @param height Validated board height (from 2 to the model board size)
  */
 Board::Board(int width, int height)
     : _width(width + 2),
@@ -175,39 +188,40 @@ std::vector<uint32_t> Board::getPattern() const {
  * @throws std::invalid_argument If the move is illegal
  */
 MoveResult Board::play(Move move) {
-  // Save the ko coordinate before the move changes it
-  std::pair<int32_t, int32_t> previous_ko = {-1, -1};
-
-  if (_koIndex != -1) {
-    previous_ko = {_getPosX(_koIndex), _getPosY(_koIndex)};
-  }
-
-  // Reset ko information for a pass
-  if (move.isPass() &&
-      (move.getColor() == COLOR_BLACK || move.getColor() == COLOR_WHITE)) {
-    _koIndex = -1;
-    return MoveResult(move, 0, {false, false, false, false}, previous_ko);
-  }
-
-  // Reject coordinates outside the board
-  if (move.getX() < 0 || move.getX() >= _width - 2 ||
-      move.getY() < 0 || move.getY() >= _height - 2) {
-    throw std::invalid_argument("Move position is outside the board.");
-  }
-
-  // Reject colors other than black or white
+  // Validate only external input; the search applies validated moves directly
   if (move.getColor() != COLOR_BLACK && move.getColor() != COLOR_WHITE) {
     throw std::invalid_argument("Move color is invalid.");
   }
+  if (!move.isPass()) {
+    if (move.getX() < 0 || move.getX() >= _width - 2 ||
+        move.getY() < 0 || move.getY() >= _height - 2) {
+      throw std::invalid_argument("Move position is outside the board.");
+    }
+    if (!_isEnabled(_getIndex(move.getX(), move.getY()), move.getColor(), false)) {
+      throw std::invalid_argument("Move is not legal.");
+    }
+  }
+  return PlayUnchecked(move);
+}
 
-  // Validation
+/**
+ * Applies a move already generated as legal without input validation.
+ * @param move Move that is legal on the current board
+ * @return Result of the move
+ */
+MoveResult Board::PlayUnchecked(Move move) {
+  // Record the ko before the move (including passes) for undo
+  std::pair<int32_t, int32_t> previous_ko = {-1, -1};
+  if (_koIndex != -1) {
+    previous_ko = {_getPosX(_koIndex), _getPosY(_koIndex)};
+  }
+  if (move.isPass()) {
+    _koIndex = -1;
+    return MoveResult(move, 0, {false, false, false, false}, previous_ko);
+  }
   int32_t index = _getIndex(move.getX(), move.getY());
   int8_t my_color = move.getColor();
   int8_t op_color = OPPOSITE(my_color);
-
-  if (!_isEnabled(index, my_color, false)) {
-    throw std::invalid_argument("Move is not legal.");
-  }
 
   // Place the stone
   _put(index, my_color);
@@ -310,9 +324,53 @@ void Board::undo(const MoveResult& result) {
     throw std::invalid_argument("Move result does not match the board.");
   }
 
-  // Save the current stone arrangement and remove the played stone
+  // Validate the restore directions first so the board is kept intact on failure
+  const std::array<int32_t, 4> capture_arounds = {-_width, 1, _width, -1};
+  for (int32_t direction = 0; direction < 4; direction++) {
+    if (result.GetCapturedDirections()[direction] &&
+        _getColor(move_index + capture_arounds[direction]) != COLOR_EMPTY) {
+      throw std::invalid_argument("Captured direction does not point to an empty position.");
+    }
+  }
   std::vector<int32_t> colors(_length, COLOR_EMPTY);
+  if (RestoreCapturedColors(result, colors) != result.getCaptured()) {
+    throw std::invalid_argument("Captured stone count does not match the board.");
+  }
+  _rebuild(colors);
+  _koIndex = (previous_ko.first == -1)
+                 ? -1
+                 : _getIndex(previous_ko.first, previous_ko.second);
+}
 
+/**
+ * Undoes the internally generated last move result without validation.
+ * @param result Last move result corresponding to the current board
+ */
+void Board::UndoUnchecked(const MoveResult& result) {
+  // Restore stones only for normal moves; a pass restores only the ko state
+  if (result.getX() != -1 || result.getY() != -1) {
+    std::vector<int32_t> colors(_length, COLOR_EMPTY);
+    RestoreCapturedColors(result, colors);
+    _rebuild(colors);
+  }
+  const auto previous_ko = result.getPreviousKo();
+  _koIndex = (previous_ko.first == -1)
+                 ? -1
+                 : _getIndex(previous_ko.first, previous_ko.second);
+}
+
+/**
+ * Creates the stone arrangement before the move.
+ * @param result Move result for the current board (position and directions are validated)
+ * @param colors Array of board length that receives the restored stone arrangement
+ * @return Number of restored opponent stones
+ */
+int32_t Board::RestoreCapturedColors(
+    const MoveResult& result, std::vector<int32_t>& colors) const {
+  const int32_t move_index = _getIndex(result.getX(), result.getY());
+  const int32_t color = result.getColor();
+
+  // Save the current stone arrangement and remove the played stone
   for (int32_t index = 0; index < _length; index++) {
     colors[index] = _getColor(index);
   }
@@ -325,15 +383,11 @@ void Board::undo(const MoveResult& result) {
   int32_t restored_size = 0;
 
   for (int32_t direction = 0; direction < 4; direction++) {
-    if (!result.getCapturedDirection(direction)) {
+    if (!result.GetCapturedDirections()[direction]) {
       continue;
     }
 
     int32_t start = move_index + capture_arounds[direction];
-
-    if (_getColor(start) != COLOR_EMPTY) {
-      throw std::invalid_argument("Captured direction does not point to an empty position.");
-    }
 
     // Avoid repeated traversal when the same group touches multiple directions
     if (restored[start]) {
@@ -364,15 +418,7 @@ void Board::undo(const MoveResult& result) {
     }
   }
 
-  if (restored_size != result.getCaptured()) {
-    throw std::invalid_argument("Captured stone count does not match the board.");
-  }
-
-  // Rebuild groups, liberties, and hashes from the restored stone arrangement
-  _rebuild(colors);
-  _koIndex = (previous_ko.first == -1)
-                 ? -1
-                 : _getIndex(previous_ko.first, previous_ko.second);
+  return restored_size;
 }
 
 /**
@@ -470,7 +516,7 @@ bool Board::isShicho(int32_t x, int32_t y) {
  * @param checkSeki true to check for seki
  * @return true if the move is legal
  */
-bool Board::isEnabled(int32_t x, int32_t y, int32_t color, bool checkSeki) {
+bool Board::isEnabled(int32_t x, int32_t y, int32_t color, bool checkSeki) const {
   // Reject moves outside the board
   if (x < 0 || x >= _width - 2 || y < 0 || y >= _height - 2) {
     return false;
@@ -485,7 +531,7 @@ bool Board::isEnabled(int32_t x, int32_t y, int32_t color, bool checkSeki) {
  * @param color Stone color
  * @param checkSeki true to check for seki
  */
-void Board::getEnableds(int32_t* enableds, int32_t color, bool checkSeki) {
+void Board::getEnableds(int32_t* enableds, int32_t color, bool checkSeki) const {
   for (int32_t y = 0; y < _height - 2; y++) {
     for (int32_t x = 0; x < _width - 2; x++) {
       if (_isEnabled(_getIndex(x, y), color, checkSeki)) {
@@ -504,6 +550,22 @@ void Board::getEnableds(int32_t* enableds, int32_t color, bool checkSeki) {
 void Board::getFixedTerritories(int32_t* territories) {
   // Update empty area data
   _updateArea();
+  std::as_const(*this).getFixedTerritories(territories);
+}
+
+/**
+ * Returns the settled territory area data without modifying the board.
+ * Uses the area information if already computed; otherwise computes it on a temporary copy.
+ * @param territories Territory data
+ */
+void Board::getFixedTerritories(int32_t* territories) const {
+  // If the area information is not computed yet, compute it on a copy of the board
+  if (!_areaUpdated) {
+    Board board(*this);
+
+    board.getFixedTerritories(territories);
+    return;
+  }
 
   // Set territory data
   for (int32_t y = 0; y < _height - 2; y++) {
@@ -637,12 +699,33 @@ void Board::getOwners(int32_t* owners, const int32_t* territories, int32_t rule)
  */
 void Board::getInputs(
     int32_t* inputs, int32_t color, float komi, int32_t rule, bool superko) {
+  // Update the ladder information, then create the inputs without modifying the board
+  _updateShicho();
+  std::as_const(*this).getInputs(inputs, color, komi, rule, superko);
+}
+
+/**
+ * Returns the input data for the model without modifying the board.
+ * Uses the ladder information if already computed; otherwise computes it on a temporary copy.
+ * @param inputs Board data to feed into the model
+ * @param color Color of the stone to play
+ * @param komi Komi value
+ * @param rule Win/loss determination rule
+ * @param superko True if the superko rule is applied
+ */
+void Board::getInputs(
+    int32_t* inputs, int32_t color, float komi, int32_t rule, bool superko) const {
+  // If the ladder information is not computed yet, compute it on a copy of the board
+  if (!_shichoUpdated) {
+    Board board(*this);
+
+    board.getInputs(inputs, color, komi, rule, superko);
+    return;
+  }
+
   constexpr int32_t length = MODEL_BOARD_SIZE * MODEL_BOARD_SIZE;
   const int32_t offset_x = (MODEL_BOARD_SIZE - _width + 2) / 2;
   const int32_t offset_y = (MODEL_BOARD_SIZE - _height + 2) / 2;
-
-  // Update ladder information
-  _updateShicho();
 
   // Initialize input data
   for (int32_t i = 0; i < MODEL_INPUT_PACK_SIZE; i++) {
@@ -1215,7 +1298,7 @@ bool Board::_isShichoRen(int32_t index) {
 
     // If a child fails, undo the chasing move and try the next candidate
     if (frame.state == SearchState::WAIT_CHILD) {
-      search_board.undo(frame.chase_result);
+      search_board.UndoUnchecked(frame.chase_result);
       frame.state = SearchState::TRY_CHASE;
       continue;
     }
@@ -1224,7 +1307,7 @@ bool Board::_isShichoRen(int32_t index) {
     if (frame.state == SearchState::TRY_CHASE) {
       if (frame.next_chase >= 2) {
         // Return to the parent if the group escapes every chasing move
-        search_board.undo(frame.escape_result);
+        search_board.UndoUnchecked(frame.escape_result);
         stack.pop_back();
         continue;
       }
@@ -1243,7 +1326,7 @@ bool Board::_isShichoRen(int32_t index) {
       }
 
       // Play the chasing move and search the child node
-      frame.chase_result = search_board.play(Move(next_pos_x, next_pos_y, op_color));
+      frame.chase_result = search_board.PlayUnchecked(Move(next_pos_x, next_pos_y, op_color));
       frame.state = SearchState::WAIT_CHILD;
       stack.emplace_back();
       continue;
@@ -1288,7 +1371,7 @@ bool Board::_isShichoRen(int32_t index) {
       return true;
     }
 
-    frame.escape_result = search_board.play(Move(curr_pos_x, curr_pos_y, color));
+    frame.escape_result = search_board.PlayUnchecked(Move(curr_pos_x, curr_pos_y, color));
 
     // Board after escape has 1 liberty -> OK (ladder)
     // Board after escape has 3 or more liberties -> NG (not a ladder)
@@ -1297,7 +1380,7 @@ bool Board::_isShichoRen(int32_t index) {
     if (search_board._renObjs[curr_ren_id].spaces.size() == 1) {
       return true;
     } else if (search_board._renObjs[curr_ren_id].spaces.size() > 2) {
-      search_board.undo(frame.escape_result);
+      search_board.UndoUnchecked(frame.escape_result);
       stack.pop_back();
       continue;
     }
@@ -1375,7 +1458,7 @@ bool Board::_isActiveKo(int32_t color) const {
  * @param checkSeki true to check for seki
  * @return true if a stone can be placed
  */
-bool Board::_isEnabled(int32_t index, int32_t color, bool checkSeki) {
+bool Board::_isEnabled(int32_t index, int32_t color, bool checkSeki) const {
   // Already has a stone -> cannot place
   if (_renIds[index] != -1) {
     return false;
@@ -1402,8 +1485,8 @@ bool Board::_isEnabled(int32_t index, int32_t color, bool checkSeki) {
       return true;
     }
 
-    // Check groups nearby
-    BoardRen ren = _renObjs[_renIds[target]];
+    // Check surrounding groups by reference without copying
+    const BoardRen& ren = _renObjs[_renIds[target]];
 
     // Friendly stone with spare liberties nearby -> can place
     if (ren.color == color && ren.spaces.size() > 1) {
@@ -1426,7 +1509,7 @@ bool Board::_isEnabled(int32_t index, int32_t color, bool checkSeki) {
  * @param color Stone color
  * @return true if subject to seki
  */
-bool Board::_isSeki(int32_t index, int32_t color) {
+bool Board::_isSeki(int32_t index, int32_t color) const {
   // Check adjacent opponent groups
   // An adjacent opponent group with only 1 liberty at the move position -> NG (can capture opponent
   // stone)
@@ -1501,7 +1584,7 @@ bool Board::_isSeki(int32_t index, int32_t color) {
  * @return true if subject to seki
  */
 bool Board::_isSekiRen(
-    int32_t index, int32_t color, std::set<int32_t>& renIds, int32_t spaceIndex) {
+    int32_t index, int32_t color, std::set<int32_t>& renIds, int32_t spaceIndex) const {
   // Create a list of opponent groups adjacent to the move position and the liberty
   // Empty position around the move position and liberty -> NG (not a seki candidate)
   int32_t op_color = OPPOSITE(color);
@@ -1606,7 +1689,8 @@ bool Board::_isSekiRen(
  * @return true if subject to seki
  */
 bool Board::_isSekiArea(
-    int32_t index, int32_t color, std::set<int32_t>& renIds, std::set<int32_t>& spacesIndices) {
+    int32_t index, int32_t color, std::set<int32_t>& renIds,
+    std::set<int32_t>& spacesIndices) const {
   // Create area and adjacent group lists for the board before placing
   int32_t op_color = OPPOSITE(color);
   std::set<int32_t> positions;
@@ -1700,7 +1784,7 @@ bool Board::_isSekiArea(
  * @param positions List of position indices
  * @return true if nakade
  */
-bool Board::_isNakade(std::set<int32_t>& positions) {
+bool Board::_isNakade(std::set<int32_t>& positions) const {
   const int32_t length = 5;
   const int32_t arounds[] = {1, -1, length, -length};
   const int32_t horizontals[] = {1, -1, 1, -1};
@@ -1821,7 +1905,7 @@ bool Board::_isNakade(std::set<int32_t>& positions) {
  * @return true if contained in a single area
  */
 bool Board::_isSingleArea(
-    std::set<int32_t>& positions, int32_t color, int32_t excludedIndex) {
+    std::set<int32_t>& positions, int32_t color, int32_t excludedIndex) const {
   int32_t op_color = OPPOSITE(color);
   std::vector<int32_t> stack;
   std::set<int32_t> areas;

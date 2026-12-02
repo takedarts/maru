@@ -27,17 +27,17 @@ class Player {
   /**
    * Creates a player object.
    * @param processor Object that executes inference
-   * @param threads Number of threads
-   * @param maxVisits Maximum number of visits
+   * @param threads Number of threads (less than 1 becomes 1)
+   * @param maxVisits Maximum number of visits (less than 1 becomes 1)
    * @param width Board width
    * @param height Board height
    * @param komi Komi value
    * @param rule Win/loss determination rule
    * @param superko True if the superko rule is applied
-   * @param pucbConstantInit Initial value of the constant multiplied by the PUCB confidence bound
-   * @param pucbConstantBase Incremental value of the constant multiplied by the PUCB confidence
-   * bound
-   * @param pucbMinVisitsRate Minimum child visit ratio prioritized by PUCB
+   * @param pucbConstantInit Initial PUCB constant (negative becomes 0; non-finite rejected)
+   * @param pucbConstantBase PUCB constant base (0 or less becomes 1; non-finite rejected)
+   * @param pucbMinVisitsRate Minimum visits rate (negative becomes 0; non-finite rejected)
+   * @throws std::invalid_argument If settings, the processor or the pending limit is invalid
    */
   Player(
       InferenceProcessor* processor, int32_t threads, int32_t maxVisits,
@@ -51,8 +51,11 @@ class Player {
 
   /**
    * Initializes the state of the player object.
+   * @param board Initial board to copy from; an empty board if nullptr
+   * @param color Color of the initial turn
+   * @throws std::invalid_argument If the board size or the turn color is invalid
    */
-  void initialize();
+  void initialize(const Board* board = nullptr, int32_t color = COLOR_BLACK);
 
   /**
    * Places a stone on the board.
@@ -86,19 +89,23 @@ class Player {
   float getPredictedScore();
 
   /**
-   * Starts board evaluation.
-   * @param equally true to distribute search counts equally
-   * @param width Search width for candidate moves
-   * @param temperature Temperature parameter for search
-   * @param noise Strength of Gumbel noise
+   * Starts the board evaluation.
+   * @param color Turn to search (the current turn if COLOR_EMPTY)
+   * @param equally True to distribute visits equally
+   * @param width Search width of candidate moves
+   * @param temperature Temperature parameter of the search
+   * @param noise Strength of the Gumbel noise
+   * @throws std::invalid_argument If the color is invalid or temperature/noise is non-finite
    */
-  void startEvaluation(bool equally, int32_t width, float temperature, float noise);
+  void startEvaluation(
+      int32_t color, bool equally, int32_t width, float temperature, float noise);
 
   /**
-   * Wait until the specified search conditions are satisfied.
+   * Waits until the specified search conditions are satisfied.
    * @param visits Number of visits
    * @param timelimit Time limit
-   * @param stop true to stop the search
+   * @param stop True to stop the search
+   * @throws std::invalid_argument If the time limit is non-finite
    */
   void waitEvaluation(int32_t visits, float timelimit, bool stop);
 
@@ -113,6 +120,14 @@ class Player {
    * @return Stone color
    */
   int32_t getColor();
+
+  /**
+   * Checks whether the arrangement appears in the current position or the game history.
+   * @param board const Board*: Board to compare (turn and superko setting are not compared)
+   * @return bool: True if a position with the same arrangement exists
+   * @throws std::invalid_argument If the board is nullptr
+   */
+  bool isRepeatedBoard(const Board* board);
 
   /**
    * Copy the board state to the specified board object.
@@ -193,6 +208,11 @@ class Player {
   int32_t _searchMaxVisits;
 
   /**
+   * Upper limit of pending evaluation nodes, validated at construction.
+   */
+  int32_t _maxEvaluatingSize;
+
+  /**
    * true to distribute search counts equally.
    */
   bool _searchEqually;
@@ -248,7 +268,14 @@ class Player {
   int32_t _updatingNodes;
 
   /**
-   * Return true when both searching and node updates are idle.
+   * Number of inference requests submitted by the search whose callbacks are not done.
+   * Incremented before submission and decremented while holding _mutex.
+   */
+  std::atomic<int32_t> _pendingCallbacks;
+
+  /**
+   * Returns true when both searching and node updates are idle.
+   * all inference request callbacks must also have completed.
    * The caller must hold _mutex.
    * @return True when both searching and node updates are idle
    */

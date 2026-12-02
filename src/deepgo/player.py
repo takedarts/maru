@@ -2,7 +2,8 @@ import logging
 import math
 import random
 import time
-from typing import List, Tuple
+from threading import Event, Thread
+from typing import Callable, List, Tuple
 
 import numpy as np
 from deepgo.exception import GoException
@@ -15,8 +16,13 @@ from .config import (COLOR_BLACK, COLOR_EMPTY, COLOR_WHITE, DEFAULT_KOMI,
                      DEFAULT_SIZE, MOVE_PASS, RULE_CH)
 from .native import NativePlayer
 from .processor import Processor
+from .validation import (finite_float, normalize_float, normalize_int,
+                         normalize_pucb_base, normalize_timelimit,
+                         validate_game_settings)
 
 LOGGER = logging.getLogger(__name__)
+STOP_CHECK_INTERVAL = 0.1
+STOP_CHECK_MARGIN = 0.01
 
 
 class Candidate(object):
@@ -106,22 +112,27 @@ class Player(object):
         pucb_min_visits_rate: float = DEFAULT_PUCB_MIN_VISITS_RATE,
         max_visits: int = DEFAULT_MAX_VISITS,
     ) -> None:
-        '''Initialize player object.
+        '''Initializes the player object.
         Args:
-            processor (Processor): Computation management object
-            threads (int): Number of threads to use
-            width (int): Board width
-            height (int): Board height
+            processor (Processor): Computation manager object
+            threads (int): Number of threads to use (less than 1 becomes 1)
+            width (int): Width of the board
+            height (int): Height of the board
             komi (float): Komi value
-            rule (int): Rule for determining the winner
-            superko (bool): True to apply superko rule
-            pucb_constant_init (float): Initial value applied to PUCB upper confidence bound
-            pucb_constant_base (float): Base value applied to PUCB upper confidence bound
-            pucb_min_visits_rate (float): Minimum child visit ratio prioritized by PUCB
-            max_visits (int): Maximum number of visits
-        Returns:
-            None: No return value.
+            rule (int): Win/loss determination rule
+            superko (bool): True to avoid repeated positions in the engine's own move choice
+            pucb_constant_init (float): Finite initial PUCB constant (negative becomes 0)
+            pucb_constant_base (float): Finite PUCB constant base (0 or less becomes 1)
+            pucb_min_visits_rate (float): Finite minimum visits rate (negative becomes 0)
+            max_visits (int): Maximum number of visits (less than 1 becomes 1)
         '''
+        # Validate game settings before type conversion and fix adjustable values at creation
+        threads = normalize_int('threads', threads, 1)
+        max_visits = normalize_int('max_visits', max_visits, 1)
+        validate_game_settings(width, height, komi, rule)
+        pucb_constant_init = normalize_float('pucb_constant_init', pucb_constant_init)
+        pucb_constant_base = normalize_pucb_base(pucb_constant_base)
+        pucb_min_visits_rate = normalize_float('pucb_min_visits_rate', pucb_min_visits_rate)
         self.native = NativePlayer(
             processor=processor.native, threads=threads, max_visits=max_visits,
             width=width, height=height, komi=komi, rule=rule, superko=superko,
@@ -133,12 +144,22 @@ class Player(object):
         self.height = height
         self.turn = 0
 
-    def initialize(self) -> None:
-        '''Initialize the board.
+        # Use the same settings as C++ for choosing dead-stone cleanup moves in Python
+        self._superko = superko
+
+    def initialize(self, board: Board | None = None, color: int = COLOR_BLACK) -> None:
+        '''Initializes the game and search state with the given board and turn.
+
+        Args:
+            board (Board | None): Initial board; an empty board if None
+            color (int): Color of the initial turn
         Returns:
-            None: No return value.
+            None: No return value
+        Raises:
+            ValueError: If the board size or the turn color is invalid
         '''
-        self.native.initialize()
+        # Reset the Python move count after the native side has copied the board
+        self.native.initialize(None if board is None else board.native, color)
         self.turn = 0
 
     def set_handicap(self, handicap: int) -> None:
@@ -161,14 +182,18 @@ class Player(object):
         return is_valid_position(pos, self.width, self.height)
 
     def get_cleanup_position(self, color: int) -> Tuple[int, int]:
-        '''Return the coordinates to remove dead stones.
+        '''Returns a position that captures dead stones.
+
+        Checks candidates in order for COM rules; with superko=True, skips repeating moves.
+
         Args:
             color (int): Color of the stone to place
         Returns:
-            Tuple[int, int]: Coordinates
+            Tuple[int, int]: First valid candidate position, or MOVE_PASS if none remain
         '''
         board = self.get_board()
         colors = board.get_colors(color)
+
         # Convert settled territories from Black's perspective to the playing color's perspective
         territories = board.get_fixed_territories() * color
         enableds = board.get_enableds(color)
@@ -186,20 +211,35 @@ class Player(object):
         positions = (targets != 0) & enableds
         ys, xs = np.where(positions)
 
-        if len(xs) == 0:
-            return MOVE_PASS
+        # Try each candidate from the original board without changing the game state
+        candidate_board = Board(self.width, self.height) if self._superko else None
+        for x, y in zip(xs, ys):
+            pos = (int(x), int(y))
+            if candidate_board is not None:
+                candidate_board.copy_from(board)
+                candidate_board.play(pos, color)
+                if self.is_repeated_board(candidate_board):
+                    continue
 
-        return xs[0], ys[0]
+            return pos
+
+        # If all candidates repeat, choose a pass as when there are no candidates
+        return MOVE_PASS
 
     def play(self, pos: Tuple[int, int], color: int | None = None) -> None:
-        '''Place a stone.
+        '''Places a stone.
+
+        superko applies to the engine's own move choice. This method does not reject moves
+        by superko; the caller is responsible for that. Board legality checks are kept.
+        Moves are stored in the history and later move choices avoid repeats if superko=True.
+
         Args:
-            pos (Tuple[int, int]): Coordinates to place stone
-            color (int | None): Stone color (if not specified, use the current turn's color)
+            pos (Tuple[int, int]): Position to place the stone
+            color (int | None): Stone color (the color to move if unspecified)
         Returns:
-            None: No return value.
+            None: No return value
         '''
-        # If the stone color is not specified, use the current turn's color
+        # Use the color to move if no color is specified
         if color is None:
             color = self.native.get_color()
 
@@ -214,6 +254,150 @@ class Player(object):
         '''
         return Candidate(*self.native.get_pass_candidate())
 
+    def _get_candidates(self, criterion: str | None = None) -> List[Candidate]:
+        '''Returns the current candidate moves sorted by the specified criterion.
+
+        Args:
+            criterion (str | None): Priority criterion; keep the original order if None
+        Returns:
+            List[Candidate]: Current candidates; an empty list if not expanded
+        '''
+        # Pause the search natively and get the statistics and values together
+        candidates = [Candidate(*c) for c in self.native.get_candidates()]
+
+        # Keep the order for random selection; apply the criterion for normal search
+        if criterion == 'visits':
+            candidates.sort(key=lambda cand: cand.visits, reverse=True)
+        elif criterion is not None:
+            candidates.sort(key=lambda cand: cand.win_chance_lcb, reverse=True)
+
+        return candidates
+
+    def _wait_evaluation(
+        self,
+        visits: int,
+        deadline: float,
+        ponder: bool,
+        callback: Callable[[List[Candidate]], None] | None,
+        interval: float,
+        criterion: str | None = None,
+        next_report: float | None = None,
+        stop_event: Event | None = None,
+    ) -> float | None:
+        '''Waits for the search with the usual stop conditions, reporting progress if needed.
+
+        Args:
+            visits (int): Target number of visits
+            deadline (float): Deadline of the whole search based on time.monotonic()
+            ponder (bool): True to keep searching after the wait completes
+            callback (Callable | None): Function receiving interim candidates on the caller thread
+            interval (float): Report interval in seconds; no interim reports if 0 or less
+            criterion (str | None): Sort criterion of interim candidates
+            next_report (float | None): Next report time carried over from a re-search
+            stop_event (Event | None): Event that stops waiting when set.
+                Used only when interim reports are disabled
+        Returns:
+            float | None: Next report time; None if interim reports are disabled
+        Raises:
+            BaseException: If waiting, getting candidates or reporting raises an exception
+        '''
+        # For a normal search or an expired deadline, wait directly without a helper thread
+        remaining_time = max(deadline - time.monotonic(), 0.0)
+        if stop_event is not None and (callback is None or interval <= 0):
+            self._wait_evaluation_until_stopped(visits, deadline, ponder, stop_event)
+            return None
+
+        if callback is None or interval <= 0 or remaining_time <= 0:
+            self.native.wait_evaluation(visits, remaining_time, not ponder)
+            return None
+
+        finished = Event()
+        errors: List[BaseException] = []
+
+        def wait() -> None:
+            '''Runs the usual search wait and notifies the caller of completion or exceptions.
+
+            Returns:
+                None: No return value
+            '''
+            try:
+                # Subtract the time spent starting the thread from the overall deadline
+                timeout = max(deadline - time.monotonic(), 0.0)
+                self.native.wait_evaluation(visits, timeout, not ponder)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        # Leave the stop decision to the usual wait and report from the caller thread
+        thread = Thread(target=wait)
+        thread.start()
+
+        try:
+            if next_report is None:
+                next_report = time.monotonic() + interval
+            while not finished.wait(max(next_report - time.monotonic(), 0.0)):
+                if finished.is_set():
+                    break
+
+                # Get the list of candidate moves
+                candidates = self._get_candidates(criterion)
+
+                # If the wait ended while getting candidates, the caller gets the final ones
+                if finished.is_set():
+                    break
+
+                if candidates:
+                    callback(candidates)
+
+                # Skip past report times after a slow report to avoid back-to-back reports
+                next_report += interval
+                now = time.monotonic()
+                if next_report <= now:
+                    next_report = now + interval
+        finally:
+            # Do not leave the wait thread behind on report errors; no further native calls
+            thread.join()
+
+        # If the wait failed, propagate it before getting the final candidates
+        if errors:
+            raise errors[0]
+        return next_report
+
+    def _wait_evaluation_until_stopped(
+        self,
+        visits: int,
+        deadline: float,
+        ponder: bool,
+        stop_event: Event,
+    ) -> None:
+        '''Keeps searching without getting candidates until a stop condition or request.
+
+        Args:
+            visits (int): Target number of visits
+            deadline (float): Deadline of the whole search based on time.monotonic()
+            ponder (bool): True to keep searching after the wait completes
+            stop_event (Event): Event that stops waiting when set
+        '''
+        # Wait natively in short slices to check for stop requests without pausing the search
+        while not stop_event.is_set():
+            remaining_time = max(deadline - time.monotonic(), 0.0)
+
+            if remaining_time <= 0:
+                break
+
+            # If the wait returns before the slice ends, the search stop condition was met
+            # Allow a margin so native truncation to milliseconds is not misdetected
+            timeout = min(remaining_time, STOP_CHECK_INTERVAL)
+            started_at = time.monotonic()
+            self.native.wait_evaluation(visits, timeout, False)
+
+            if time.monotonic() - started_at < timeout - STOP_CHECK_MARGIN:
+                break
+
+        # After waiting, stop the search if needed as in the usual wait
+        self.native.wait_evaluation(0, 0.0, not ponder)
+
     def get_random_candidate(
         self,
         width: int = 16,
@@ -222,24 +406,42 @@ class Player(object):
         noise: float = 0.0,
         delta: float = 0.1,
         ponder: bool = False,
+        color: int | None = None,
+        callback: Callable[[List[Candidate]], None] | None = None,
+        interval: float | None = None,
     ) -> Candidate:
-        '''Return a random move.
+        '''Returns a random move.
         Args:
             width (int): Number of candidate moves
-            timelimit (float): Time limit in seconds
+            timelimit (float): Time limit (seconds)
             temperature (float): Temperature parameter
-            noise (float): Strength of Gumbel noise for search
-            delta (float): Maximum acceptable win rate decrease
+            noise (float): Strength of the Gumbel noise in the search
+            delta (float): Acceptable decrease in win rate
             ponder (bool): True to continue searching
+            color (int | None): Color to search (the current turn if None)
+            callback (Callable | None): Receiver of interim candidates; no reports if None
+            interval (float | None): Report interval in seconds; no reports if None or 0 or less
         Returns:
             Candidate: Candidate move
         '''
-        # Use 1.0 for search temperature and the requested temperature for final sampling
-        self.native.start_evaluation(True, width, 1.0, noise)
-        self.native.wait_evaluation(width + 1, timelimit, not ponder)
+        # Fix the dynamic search conditions once before starting the search
+        width = normalize_int('width', width, 1)
+        timelimit = normalize_timelimit(timelimit)
+        temperature = normalize_float('temperature', temperature, 1e-3)
+        noise = normalize_float('noise', noise)
+        delta = min(normalize_float('delta', delta), 1.0)
+        interval = finite_float('interval', interval) if interval is not None else 0.0
 
-        # Create a list of candidate moves
-        candidates = [Candidate(*c) for c in self.native.get_candidates()]
+        # Use temperature 1.0 for the search and apply the given one to the final draw
+        started_at = time.monotonic()
+        deadline = started_at + timelimit
+        next_report = started_at + interval if callback is not None and interval > 0 else None
+        self.native.start_evaluation(True, width, 1.0, noise, color)
+        self._wait_evaluation(
+            width + 1, deadline, ponder, callback, interval, next_report=next_report)
+
+        # Create the list of candidate moves
+        candidates = self._get_candidates()
 
         # Keep all searched candidates for log statistics
         evaluated_candidates = candidates
@@ -251,8 +453,9 @@ class Player(object):
         candidates = [
             c for c in candidates if c.win_chance >= max_win_chance - delta]
 
-        # Convert policy values to selection probabilities
-        probs = [c.policy**(1 / max(temperature, 1e-3)) for c in candidates]
+        # Convert the policy values into selection probabilities
+        max_policy = max(c.policy for c in candidates)
+        probs = [(c.policy / max_policy)**(1 / temperature) for c in candidates]
 
         # Return a randomly selected candidate move
         candidate = random.choices(candidates, weights=probs, k=1)[0]
@@ -280,61 +483,79 @@ class Player(object):
         noise: float = 0.0,
         ponder: bool = False,
         extends: int = 0,
+        color: int | None = None,
+        callback: Callable[[List[Candidate]], None] | None = None,
+        interval: float | None = None,
+        stop_event: Event | None = None,
     ) -> List[Candidate]:
-        '''Evaluate the board.
+        '''Evaluates the board.
         Args:
             visits (int): Target number of visits
-            timelimit (float): Time limit in seconds, including search extensions
-            equally (bool): True to equalize search visits, False to use UCB or PUCB
-            criterion (str): Candidate priority criterion ('value' or 'visits')
-            width (int | None): Search width; None or 0 selects automatic adjustment
-            temperature (float): Temperature parameter for search
-            noise (float): Strength of Gumbel noise for search
+            timelimit (float): Time limit including re-searches (seconds)
+            equally (bool): True to visit first moves equally, False to use PUCB, etc.
+            criterion (str): Priority criterion of candidates ('value' or 'visits')
+            width (int): Search width (candidates up to this width are searched; 0 for automatic)
+            temperature (float): Temperature parameter of the search
+            noise (float): Strength of the Gumbel noise in the search
             ponder (bool): True to continue searching
-            extends (int): Maximum number of search extensions
+            extends (int): Maximum number of re-searches
+            color (int | None): Color to search (the current turn if None)
+            callback (Callable | None): Receiver of interim candidates; no reports if None
+            interval (float | None): Report interval in seconds; no reports if None or 0 or less
+            stop_event (Event | None): Event that stops the search when set; unused if None
         Returns:
             List[Candidate]: List of candidate moves
         '''
-        # Set a shared deadline and a fixed visit increment for search extensions
-        deadline = time.monotonic() + timelimit
+        # Keep setting validation out of the re-search and candidate loops
+        visits = normalize_int('visits', visits)
+        timelimit = normalize_timelimit(timelimit)
+        temperature = normalize_float('temperature', temperature, 1e-3)
+        noise = normalize_float('noise', noise)
+        width = normalize_int('width', width) if width is not None else 0
+        extends = normalize_int('extends', extends)
+        interval = finite_float('interval', interval) if interval is not None else 0.0
+        if criterion not in ('value', 'visits'):
+            raise ValueError('Unknown candidate criterion.')
+
+        # Set the deadline and the visit increment shared by re-searches
+        started_at = time.monotonic()
+        deadline = started_at + timelimit
+        next_report = started_at + interval if callback is not None and interval > 0 else None
         additional_visits = max(visits // 2, 1)
         candidates: List[Candidate] = []
         repeats = 0
 
-        # Set the search width and extension limit
-        width = width if width is not None else 0
-        extends = max(extends, 0)
-
         # Run the initial search and at most the requested number of extensions
         while repeats <= extends:
-            # Skip extensions when less than one second remains
+            # Skip re-searches with less than one second left or after a stop request
             remaining_time = max(deadline - time.monotonic(), 0.0)
+
             if repeats > 0 and remaining_time < 1.0:
                 break
 
+            if repeats > 0 and stop_event is not None and stop_event.is_set():
+                break
+
             # Increase the cumulative visit target from the initial requested count
-            target_visits = visits + repeats * additional_visits
+            target_visits = min(visits + repeats * additional_visits, 0x7fffffff)
 
             # Evaluate the board
             LOGGER.debug('Evaluation: %d visits, %.1f seconds', target_visits, remaining_time)
-            self.native.start_evaluation(equally, width, temperature, noise)
 
-            # Include time spent starting the search in the shared time limit
-            remaining_time = max(deadline - time.monotonic(), 0.0)
-            self.native.wait_evaluation(target_visits, remaining_time, not ponder)
+            # Re-searches with the same color keep the native accumulated visits and tree
+            self.native.start_evaluation(equally, width, temperature, noise, color)
 
-            # Create a list of candidate moves
-            candidates = [Candidate(*c) for c in self.native.get_candidates()]
+            # Subtract the time spent starting the search from the time limit
+            next_report = self._wait_evaluation(
+                target_visits, deadline, ponder, callback, interval, criterion, next_report,
+                stop_event)
+
+            # Create the list of candidate moves
+            candidates = self._get_candidates(criterion)
 
             # Add a pass candidate when no candidates are available
             if not candidates:
                 candidates.append(self.get_pass_candidate())
-
-            # Sort candidates
-            if criterion == 'visits':
-                candidates.sort(key=lambda cand: cand.visits, reverse=True)
-            else:
-                candidates.sort(key=lambda cand: cand.win_chance_lcb, reverse=True)
 
             # Output search statistics and candidates
             if LOGGER.isEnabledFor(logging.DEBUG):
@@ -368,11 +589,11 @@ class Player(object):
         self.native.wait_evaluation(0, 0.0, True)
 
     def get_predicted_territories(self) -> np.ndarray:
-        '''Predict the final territories of the current board.
+        '''Predicts the final territories of the current board.
         Returns:
             np.ndarray: Predicted territories from Black's perspective
         '''
-        # Get the current board's settled territories before computing territories in C++
+        # Get the settled territories of the board before the C++ territory computation
         board_territories = self.get_board().get_fixed_territories()
 
         # Get predicted territories from the C++ root node
@@ -399,6 +620,16 @@ class Player(object):
         board = Board(self.width, self.height)
         self.native.copy_board_to(board.native)
         return board
+
+    def is_repeated_board(self, board: Board) -> bool:
+        '''Checks whether the arrangement appears in the current position or the game history.
+
+        Args:
+            board (Board): Board to compare
+        Returns:
+            bool: True if a position with the same arrangement exists, regardless of superko or turn
+        '''
+        return self.native.is_repeated_board(board.native)
 
     def get_captured(self, color: int) -> int:
         '''Return the number of captured stones of the specified color.

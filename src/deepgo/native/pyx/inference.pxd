@@ -10,9 +10,13 @@ cdef extern from "cpp/InferenceModel.h" namespace "deepgo":
         @staticmethod
         vector[int32_t] getAvailableGPUs() except +
 
-        InferenceModel(string filename, int32_t gpu, cpp_bool fp16, cpp_bool deterministic) except +
+        InferenceModel(
+            string filename, int32_t gpu, cpp_bool fp16, cpp_bool deterministic,
+            cpp_bool useCudaGraph) except +
         void forward(int32_t* inputs, float* outputs, int32_t size) except +
+        int32_t getBatchSize()
         cpp_bool isCuda()
+        cpp_bool usesCudaGraph()
 
 
 cdef extern from "cpp/InferenceProcessor.h" namespace "deepgo":

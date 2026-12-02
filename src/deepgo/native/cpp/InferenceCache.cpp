@@ -1,5 +1,7 @@
 #include "InferenceCache.h"
 
+#include <algorithm>
+
 namespace deepgo {
 
 /**
@@ -13,12 +15,12 @@ InferenceCacheEntry::InferenceCacheEntry(
     : _result(result), _orderIterator(orderIterator) {}
 
 /**
- * Create an inference cache.
- * @param cacheSize Maximum number of cached inference results
+ * Creates a cache of inference results.
+ * @param cacheSize Maximum number of cached results (negative becomes 0; 0 disables it)
  */
 InferenceCache::InferenceCache(int32_t cacheSize)
     : _mutex(),
-      _cacheSize(cacheSize),
+      _cacheSize(std::max(cacheSize, 0)),
       _order(),
       _entries(),
       _hitRate(0.0f) {}

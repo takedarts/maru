@@ -8,6 +8,10 @@ import numpy
 cimport numpy
 
 from deepgo.config import MODEL_INPUT_PACK_SIZE
+from deepgo.validation import (finite_float, normalize_float, normalize_int,
+                               normalize_pucb_base, validate_board_size,
+                               validate_device_ids, validate_game_settings,
+                               validate_inference_sizes)
 from pyx.board cimport Board
 from pyx.move cimport Move, MoveResult
 
@@ -17,11 +21,13 @@ cdef class NativeBoard:
     cdef Board *board
 
     def __cinit__(self, width: int, height: int) -> None:
-        '''Create board object.
+        '''Creates a board object.
         Args:
-            width (int): Board width
-            height (int): Board height
+            width (int): Width of the board
+            height (int): Height of the board
         '''
+        # Validate only external input before allocation; internal boards are not rechecked
+        validate_board_size(width, height)
         self.board = new Board(width, height)
 
     def __dealloc__(self) -> None:
@@ -53,14 +59,17 @@ cdef class NativeBoard:
         Tuple[bool, bool, bool, bool],
         Tuple[int, int],
     ]:
-        '''Place a stone at the specified position.
+        '''Places a stone at the specified position.
         Args:
             pos (Tuple[int, int]): Position to place the stone
             color (int): Stone color
         Returns:
             Tuple[Tuple[int, int], int, int, Tuple[bool, bool, bool, bool],
-                  Tuple[int, int]]: Move result
+                  Tuple[int, int]]: Result of the move
         '''
+        # Validate the color before converting it to the narrow integer inside Move
+        if color not in (-1, 1):
+            raise ValueError('Move color is invalid.')
         cdef MoveResult result = self.board.play(Move(pos[0], pos[1], color))
         cdef pair[int32_t, int32_t] previous_ko = result.getPreviousKo()
 
@@ -249,15 +258,19 @@ cdef class NativeBoard:
         return data.reshape((height, width))
 
     def get_inputs(self, color: int, komi: float, rule: int, superko: bool) -> numpy.ndarray:
-        '''Get the board data to be fed into the inference model.
+        '''Returns the board data to feed into the inference model.
         Args:
-            color (int): Stone color to play
-            komi (float): Komi points
-            rule (int): Rule for determining the winner
-            superko (bool): True to apply superko rule
+            color (int): Color of the stone to play
+            komi (float): Komi value
+            rule (int): Win/loss determination rule
+            superko (bool): True if the superko rule is applied
         Returns:
-            numpy.ndarray: Board input data
+            numpy.ndarray: Board data
         '''
+        # Validate the settings before fixed-point conversion, even for direct external use
+        validate_game_settings(self.board.getWidth(), self.board.getHeight(), komi, rule)
+        if color not in (-1, 1):
+            raise ValueError('Invalid input color.')
         cdef numpy.ndarray[numpy.int32_t, ndim=1, mode='c'] inputs = numpy.zeros(
             (MODEL_INPUT_PACK_SIZE,), dtype=numpy.int32)
 

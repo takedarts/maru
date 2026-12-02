@@ -1,54 +1,109 @@
-'''Check TensorRT compilation plumbing without requiring a CUDA runtime.'''
+'''Check ExportedProgram compilation and TensorRT plumbing without a CUDA runtime.'''
 
 import importlib
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
+
+from deepgo.board import Board
+from deepgo.config import COLOR_BLACK, RULE_CH
+from deepgo.gpu import get_model_format, read_model_metadata
+from deepgo.native import NativeInferenceModel
+from tests.support import ProbeModel, save_exported_model, unpack
 
 compiler = importlib.import_module('compile')
 
 
 class CompileTest(unittest.TestCase):
-    '''Verify device selection and compilation error handling.'''
+    '''Verify backend selection, CPU packaging and TensorRT argument forwarding.'''
 
-    def test_device_and_save(self) -> None:
-        '''Forward the selected GPU and flags and save the compiled module; return None.
+    def test_resolve_options(self) -> None:
+        '''Select AOTI and SDPA on the CPU and reject unsupported options; return None.
         Returns:
             None: No return value.
         '''
-        model = Mock(spec=torch.jit.ScriptModule)
+        cpu = torch.device('cpu')
+        self.assertEqual(compiler.resolve_device(-1), cpu)
+        self.assertEqual(compiler.resolve_backend('auto', cpu), 'aoti')
+        self.assertEqual(compiler.resolve_attention('auto', 'aoti', cpu), 'sdpa')
+        # TensorRT and FlexAttention require an NVIDIA CUDA device.
+        with self.assertRaises(ValueError):
+            compiler.resolve_backend('tensorrt', cpu)
+        with self.assertRaises(ValueError):
+            compiler.resolve_attention('flex', 'aoti', cpu)
+
+        # TensorRT-only options cannot be combined with an explicit AOTI backend.
+        with patch.object(sys, 'argv', [
+            'compile.py', 'model.ep', 'model.pt2', '--backend', 'aoti',
+            '--truncate-long-and-double',
+        ]), patch.object(sys, 'stderr', Mock()), self.assertRaises(SystemExit):
+            compiler.parse_args()
+
+    def test_compile_cpu_package(self) -> None:
+        '''Compile an ExportedProgram on the CPU and run the package natively; return None.
+        Returns:
+            None: No return value.
+        '''
+        with tempfile.TemporaryDirectory() as temporary:
+            ep_path = Path(temporary) / 'probe.ep'
+            pt2_path = Path(temporary) / 'probe.pt2'
+            save_exported_model(ep_path, ProbeModel(0))
+            self.assertEqual(get_model_format(ep_path), 'ep')
+
+            # The package records the actual conditions used for compilation.
+            metadata = compiler.save_compiled_model(ep_path, pt2_path, gpu=-1, batch_size=3)
+            self.assertEqual(get_model_format(pt2_path), 'pt2')
+            # AOTInductor adds its own entries, so compare only the keys written by compile.py.
+            stored = read_model_metadata(pt2_path)
+            self.assertEqual({key: stored[key] for key in metadata}, metadata)
+            self.assertEqual(metadata['backend'], 'aoti')
+            self.assertEqual(metadata['attention'], 'sdpa')
+            self.assertEqual(metadata['device_type'], 'cpu')
+            self.assertEqual(metadata['precision'], 'fp32')
+            self.assertEqual(metadata['batch_size'], '3')
+            self.assertEqual(metadata['model_name'], 'test')
+
+            # Native inference splits and pads inputs to the fixed batch size.
+            packed = np.stack([Board(9, 9).get_inputs(COLOR_BLACK, 6.5, RULE_CH, False)] * 5)
+            native = NativeInferenceModel(str(pt2_path), -1, False, True)
+            self.assertEqual(native.get_batch_size(), 3)
+            np.testing.assert_allclose(
+                native.forward(packed), unpack(packed)[:, :1810], atol=1e-6)
+
+            # Precision mismatches and existing outputs are rejected.
+            with self.assertRaises(ValueError):
+                NativeInferenceModel(str(pt2_path), -1, True, True)
+            with self.assertRaises(FileExistsError):
+                compiler.save_compiled_model(ep_path, pt2_path, gpu=-1, batch_size=3)
+
+    def test_tensorrt_package(self) -> None:
+        '''Forward the selected GPU and flags to Torch-TensorRT; return None.
+        Returns:
+            None: No return value.
+        '''
         backend = Mock()
-        device = torch.device('cuda:2')
-        # Keep the model scripted so this test does not allocate a real CUDA tensor.
-        with patch.object(compiler, 'torch_tensorrt', backend), \
-                patch.object(torch.cuda, 'is_available', return_value=True), \
-                patch.object(torch.cuda, 'device') as device_context, \
-                patch.object(torch.cuda, 'current_device', return_value=2), \
-                patch.object(torch.jit, 'save') as save:
-            compiler.save_tensorrt_model(
-                'output.pt', model, batch_size=8, device=device,
-                dtype=torch.float32, require_full_compilation=True,
-                truncate_long_and_double=True)
-        device_context.assert_called_once_with(device)
+        backend.runtime = SimpleNamespace(TorchTensorRTModule=type('Module', (), {}))
+        exported = Mock()
+        inputs = Mock()
+        metadata = {'backend': 'tensorrt'}
+        device = torch.device('cuda', 2)
+        # Mock the import so the test does not need TensorRT or a CUDA tensor.
+        with patch.object(compiler, 'load_tensorrt', return_value=backend):
+            compiler.save_tensorrt_package(
+                Path('output.pt2'), exported, inputs, metadata, device=device,
+                require_full_compilation=True, truncate_long_and_double=True)
         backend.Device.assert_called_once_with(gpu_id=2)
-        model.to.assert_called_once_with(device, torch.float32)
-        model.eval.assert_called_once_with()
-        kwargs = backend.compile.call_args.kwargs
+        kwargs = backend.dynamo.compile.call_args.kwargs
         self.assertEqual(kwargs['device'], backend.Device.return_value)
+        self.assertEqual(kwargs['arg_inputs'], [inputs])
         self.assertTrue(kwargs['require_full_compilation'])
-        self.assertTrue(kwargs['truncate_long_and_double'])
-        backend.Input.assert_called_once_with(shape=(8, 11936), dtype=torch.float32)
-        save.assert_called_once_with(backend.compile.return_value, 'output.pt')
-
-    def test_unavailable_backend(self) -> None:
-        '''Report missing TensorRT or CUDA before allocating a model; return None.
-        Returns:
-            None: No return value.
-        '''
-        with patch.object(compiler, 'torch_tensorrt', None), self.assertRaises(ImportError):
-            compiler.compile_tensorrt_model(Mock())
-        with patch.object(compiler, 'torch_tensorrt', Mock()), \
-                patch.object(torch.cuda, 'is_available', return_value=False), \
-                self.assertRaisesRegex(RuntimeError, 'CUDA is not available'):
-            compiler.compile_tensorrt_model(Mock())
+        self.assertTrue(kwargs['truncate_double'])
+        save_kwargs = backend.save.call_args.kwargs
+        self.assertEqual(save_kwargs['output_format'], 'aot_inductor')
+        self.assertEqual(save_kwargs['inductor_configs'], {'aot_inductor.metadata': metadata})

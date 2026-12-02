@@ -1,5 +1,6 @@
-'''Small CPU models and independent input decoding for engine regression tests.'''
+'''Small CPU models, PT2 packaging and independent input decoding for engine tests.'''
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -64,12 +65,52 @@ class SearchModel(torch.nn.Module):
         return torch.cat((policy, territories, values), dim=1)
 
 
-def save_search_model(path: Path) -> None:
-    '''Save a test TorchScript model at path (Path); return None.
+def save_exported_model(path: Path, model: torch.nn.Module) -> None:
+    '''Export a test model as an ExportedProgram (.ep) with a dynamic batch dimension.
+    Args:
+        path (Path): Destination of the ExportedProgram
+        model (torch.nn.Module): Model to export
     Returns:
         None: No return value.
     '''
+    # Use a batch of 2 because export treats a dimension of size 1 as a constant.
+    inputs = torch.zeros((2, MODEL_INPUT_SIZE))
+    batch = torch.export.Dim('batch', min=1)
+    exported = torch.export.export(
+        model.eval(), (inputs,), dynamic_shapes=({0: batch},), strict=False)
+
+    # Store the same metadata as DeepGo's exporter so compile.py can verify the inputs.
+    metadata = json.dumps({
+        'schema_version': 1, 'model_name': 'test', 'device_type': 'cpu',
+        'input_dtype': 'float32', 'precision': 'fp32',
+    })
+    with path.open('xb') as stream:
+        torch.export.save(exported, stream, extra_files={'metadata.json': metadata})
+
+
+def save_test_package(path: Path, model: torch.nn.Module, batch_size: int = 4) -> Path:
+    '''Compile a test model into a CPU PT2 package through an ExportedProgram.
+    Args:
+        path (Path): Destination of the PT2 package
+        model (torch.nn.Module): Model to compile
+        batch_size (int): Fixed batch size of the package
+    Returns:
+        Path: Path of the created PT2 package
+    '''
+    # Import the compiler lazily because it lives in src/compile.py.
+    from compile import save_compiled_model
+
+    # Export next to the package and compile with the default AOTInductor backend.
+    ep_path = path.with_suffix('.ep')
+    save_exported_model(ep_path, model)
+    save_compiled_model(ep_path, path, gpu=-1, fp16=False, batch_size=batch_size)
+    return path
+
+
+def save_search_model(path: Path) -> Path:
+    '''Save the search test model as a CPU PT2 package at path (Path).
+    Returns:
+        Path: Path of the created PT2 package
+    '''
     # Keep model generation independent of training code and trained weights.
-    model = SearchModel().eval()
-    inputs = torch.zeros((1, MODEL_INPUT_SIZE))
-    torch.jit.trace(model, inputs).save(str(path))
+    return save_test_package(path, SearchModel())

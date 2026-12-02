@@ -119,9 +119,9 @@ class InferenceProcessor {
   std::condition_variable _queueCondition;
 
   /**
-   * Inference waiting queue.
+   * Inference request queue.
    */
-  std::queue<std::pair<MctsNode*, InferenceExecutorCallback>> _queue;
+  std::queue<InferenceRequest> _queue;
 
   /**
    * Inference result cache.

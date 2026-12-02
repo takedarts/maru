@@ -1,5 +1,10 @@
 #include "InferenceProcessor.h"
 
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
 #include "MctsManager.h"
 #include "MctsNode.h"
 #include "MctsParameter.h"
@@ -9,12 +14,13 @@ namespace deepgo {
 /**
  * Creates an inference processor object.
  * @param model Model file
- * @param gpus List of GPU numbers
- * @param fp16 true to use half precision
- * @param deterministic true to run deterministically
- * @param batchSize Batch size
- * @param threadsPerGpu Number of threads per GPU
- * @param cacheSize Cache size for inference results
+ * @param gpus List of execution devices (must not be empty; -1 for the CPU)
+ * @param fp16 True to use half precision
+ * @param deterministic True to run deterministically
+ * @param batchSize Batch size (less than 1 becomes 1)
+ * @param threadsPerGpu Number of threads per GPU (less than 1 becomes 1)
+ * @param cacheSize Cache size of inference results
+ * @throws std::invalid_argument If the device list or the size calculation is invalid
  */
 InferenceProcessor::InferenceProcessor(
     std::string model, std::vector<int32_t> gpus, bool fp16, bool deterministic,
@@ -25,11 +31,54 @@ InferenceProcessor::InferenceProcessor(
       _cache(cacheSize),
       _executors(),
       _terminated(false),
-      _threadSize(static_cast<int32_t>(gpus.size()) * threadsPerGpu),
-      _batchSize(batchSize) {
-  for (int32_t gpu : gpus) {
-    _executors.emplace_back(std::make_unique<InferenceExecutor>(
-        this, model, gpu, fp16, deterministic, batchSize, threadsPerGpu));
+      _threadSize(0),
+      _batchSize(std::max(batchSize, 1)) {
+  // Get the upper limit of the 32-bit integers storing device and thread counts
+  const int32_t max_value = std::numeric_limits<int32_t>::max();
+
+  // Ensure devices exist and their count can be represented by a 32-bit integer
+  if (gpus.empty() || gpus.size() > static_cast<size_t>(max_value)) {
+    throw std::invalid_argument("At least one inference device is required.");
+  }
+
+  // Adjust the number of inference threads per device to at least 1
+  const int32_t threads_per_gpu = std::max(threadsPerGpu, 1);
+
+  // Compute the total thread count with a wider type to avoid overflow
+  const int64_t thread_size = static_cast<int64_t>(gpus.size()) * threads_per_gpu;
+
+  // Ensure the total thread count fits in the 32-bit integer storage
+  if (thread_size > max_value) {
+    throw std::invalid_argument("Inference thread count exceeds int32 range.");
+  }
+
+  // Ensure 5x (batch size * total threads), the pending evaluation limit, fits in int32
+  if (static_cast<int64_t>(_batchSize) * thread_size > max_value / 5) {
+    throw std::invalid_argument("Evaluation queue size exceeds int32 range.");
+  }
+
+  // Store the validated total thread count for use during search
+  _threadSize = static_cast<int32_t>(thread_size);
+
+  try {
+    // Create an inference executor per device with the validated settings
+    for (int32_t gpu : gpus) {
+      _executors.emplace_back(std::make_unique<InferenceExecutor>(
+          this, model, gpu, fp16, deterministic, _batchSize, threads_per_gpu));
+    }
+  } catch (...) {
+    // If creating a later executor fails, request termination of started workers
+    {
+      std::lock_guard<std::mutex> lock(_queueMutex);
+      _terminated = true;
+    }
+
+    // Wake waiting workers, destroy the executors and wait for the threads to finish
+    _queueCondition.notify_all();
+    _executors.clear();
+
+    // Propagate the cause of the executor creation failure to the caller
+    throw;
   }
 }
 
@@ -83,12 +132,24 @@ void InferenceProcessor::submit(MctsNode* node, std::function<void(MctsNode*)> c
     callback(node);
   };
 
+  // Create the inference request and build the model inputs outside the lock
+  // Leave only an input copy for inference threads after they acquire the GPU
+  // Reference the node's board without copying since it does not change after creation
+  InferenceRequest request{node, {}, exec_callback};
+  const Board& board = node->getBoard();
+
+  board.getInputs(
+      request.inputs.data(), node->getNextColor(), node->getKomi(),
+      node->getRule(), node->getSuperko());
+
   // Adds an inference request to the waiting queue
   {
     std::lock_guard<std::mutex> lock(_queueMutex);
-    _queue.push({node, exec_callback});
-    _queueCondition.notify_one();
+    _queue.push(std::move(request));
   }
+
+  // Notify after releasing the lock so the woken thread can acquire it immediately
+  _queueCondition.notify_one();
 }
 
 /**
@@ -102,6 +163,11 @@ void InferenceProcessor::submit(MctsNode* node, std::function<void(MctsNode*)> c
  */
 float InferenceProcessor::predict(
     Board* board, int32_t color, float komi, int32_t rule, bool superko) {
+  // For external synchronous evaluation, check the board and color before creating a node
+  if (board == nullptr || (color != COLOR_BLACK && color != COLOR_WHITE)) {
+    throw std::invalid_argument("A board and a valid color are required.");
+  }
+
   // Creates a temporary MCTS node for synchronous evaluation, reusing the standard inference path
   MctsParameter parameter(
       board->getWidth(), board->getHeight(), komi, rule, superko,
@@ -112,17 +178,22 @@ float InferenceProcessor::predict(
   // Sets the board state in the node object
   node->initialize(board, -1, -1, OPPOSITE(color), 0);
 
-  // Creates synchronization objects and a condition variable to wait for inference completion
+  // Protect the completion flag update and the wait condition with the same lock
   std::mutex mutex;
   std::condition_variable cv;
+  bool completed = false;
 
-  // Executes inference and waits for the node's evaluation value to be updated
-  {
-    std::unique_lock<std::mutex> lock(mutex);
+  // Submit outside the lock because a cache hit invokes the callback synchronously
+  submit(node, [&mutex, &cv, &completed](MctsNode*) {
+    std::lock_guard<std::mutex> lock(mutex);
+    completed = true;
+    // Complete the notification before the waiter destroys the sync objects
+    cv.notify_one();
+  });
 
-    submit(node, [&cv](MctsNode*) { cv.notify_one(); });
-    cv.wait(lock, [node] { return node->isEvaluated(); });
-  }
+  // Detect completion before waiting via a flag to avoid missed notifications
+  std::unique_lock<std::mutex> lock(mutex);
+  cv.wait(lock, [&completed] { return completed; });
 
   return node->getNodeValue();
 }

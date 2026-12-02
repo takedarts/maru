@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <limits>
 #include <random>
+#include <stdexcept>
+#include <unordered_set>
 
 #include "MctsManager.h"
 
@@ -13,6 +16,51 @@ namespace deepgo {
 // policy sampling and Gumbel noise during search
 thread_local static std::random_device random_seed_gen;
 thread_local static std::default_random_engine random_engine(random_seed_gen());
+
+/**
+ * Terms of the PUCB calculation shared among child nodes.
+ */
+struct PucbTerms {
+  /**
+   * Coefficient of the PUCB exploration term.
+   */
+  float cPucb;
+
+  /**
+   * Square root of the parent node's total visits.
+   */
+  float sqrtTotalVisits;
+
+  /**
+   * Minimum visits (the condition holds if visits are below this value).
+   */
+  float minVisits;
+};
+
+/**
+ * Computes the PUCB terms shared among child nodes from the parent node's information.
+ * @param parameter Search parameters
+ * @param totalVisits Total visits of the parent node
+ * @param childrenSize Number of child nodes of the parent (1 or more)
+ * @return Terms shared among the child nodes
+ */
+static PucbTerms calculatePucbTerms(
+    const MctsParameter& parameter, int32_t totalVisits, int32_t childrenSize) {
+  float pucb_constant_base = parameter.getPucbConstantBase();
+  float pucb_constant_init = parameter.getPucbConstantInit();
+  float pucb_min_visits_rate = parameter.getPucbMinVisitsRate();
+
+  // Compute the PUCB coefficient that grows with the number of visits
+  float c_pucb_inc = std::log((1 + totalVisits + pucb_constant_base) / pucb_constant_base);
+  float c_pucb = pucb_constant_init * (1.0f + c_pucb_inc);
+
+  // Compute the square root of visits and the minimum visits from the average
+  float sqrt_total_visits = std::sqrt(static_cast<float>(totalVisits));
+  float avg_visits = static_cast<float>(totalVisits) / static_cast<float>(childrenSize);
+  float min_visits = avg_visits * pucb_min_visits_rate;
+
+  return PucbTerms{c_pucb, sqrt_total_visits, min_visits};
+}
 
 /**
  * Creates a search node object.
@@ -44,7 +92,8 @@ MctsNode::MctsNode(MctsManager* manager)
       _mctsSelects(0),
       _mctsProceeds(0),
       _waitingPolicies(),
-      _waitingMoves() {
+      _waitingMoves(),
+      _used(false) {
 }
 
 /**
@@ -59,6 +108,9 @@ void MctsNode::initialize() {
   _komi = _manager->getParameter().getKomi();
   _captured = 0;
   _passed = 0;
+
+  // Precompute area and ladder information so inference can use the board without copying
+  _board.updateStatus();
 }
 
 /**
@@ -79,17 +131,27 @@ void MctsNode::initialize(
   _komi = _manager->getParameter().getKomi();
   _captured = captured;
   _passed = 0;
+
+  // Precompute area and ladder information so inference can use the board without copying
+  _board.updateStatus();
 }
 
 /**
  * Applies an inference result.
+ * Without superko, a repeated arrangement and turn is a drawn leaf, except for root and passes.
  * @param result Inference result
  */
 void MctsNode::applyInferenceResult(const InferenceResult& result) {
   std::unique_lock<std::shared_mutex> lock(_mutex);
 
-  // Update the board evaluation value
-  _nodeValue = result.getValue();
+  // Starting from the parent, look for past positions with the same arrangement and turn
+  // The root and passes are not treated as terminal by repetition
+  bool is_repeated =
+      !getSuperko() && _parent != nullptr && !_move.isPass() &&
+      _parent->_isRepeatedBoard(BoardHash(&_board, getNextColor()));
+
+  // Treat a repeated position as a draw; otherwise use the inference result
+  _nodeValue = is_repeated ? 0.0f : result.getValue();
 
   // Update predicted territory probabilities
   _territories = result.getTerritories();
@@ -101,81 +163,95 @@ void MctsNode::applyInferenceResult(const InferenceResult& result) {
   // Update the list of predicted move probabilities
   _policies.clear();
 
-  // Create candidates from inference results for ordinary positions and root positions
-  // Treat non-root positions with at least two consecutive passes as terminal nodes
-  if (_passed < 2 || _parent == nullptr) {
-    // Create a working board for applying candidate moves
-    Board candidate_board(_board);
-
+  // Repeated positions and non-root positions after two or more passes are leaf nodes
+  // For the root position, create candidates when it is reevaluated
+  if (!is_repeated && (_passed < 2 || _parent == nullptr)) {
     // Build a candidate list excluding superko moves
     const auto& result_policies = result.getPolicies();
+    const bool superko = getSuperko();
     std::vector<std::pair<Move, float>> filtered_policies;
 
+    // When applying superko, collect the hash values of this node and its ancestors and
+    // the root node once before looping over the candidate moves
+    std::unordered_set<uint64_t> ancestor_hashes;
+    const MctsNode* root_node = this;
+
+    if (superko) {
+      for (const MctsNode* node = this; node != nullptr; node = node->_parent) {
+        ancestor_hashes.insert(node->_board._hash);
+        root_node = node;
+      }
+    }
+
+    filtered_policies.reserve(result_policies.size());
+
     for (const auto& policy : result_policies) {
-      // Exclude passes from superko checks
-      if (policy.first.isPass()) {
+      // Skip the check when superko is not applied and for passes
+      if (!superko || policy.first.isPass()) {
         filtered_policies.push_back(policy);
         continue;
       }
 
-      // Apply the candidate to the working board
-      candidate_board.copyFrom(&_board);
-      candidate_board.play(policy.first);
+      // Create the hash key after applying the candidate move without copying the board
+      BoardHash black_hash(&_board, policy.first, COLOR_BLACK);
+      BoardHash white_hash(&_board, policy.first, COLOR_WHITE);
 
-      // Do not register candidates that violate superko
-      if (_isSuperkoBoard(&candidate_board)) {
+      // Search positions that appeared before the root with both black and white to play
+      const auto& appeared_hashes = root_node->_appearedBoardHashes;
+      bool repeated =
+          appeared_hashes.find(black_hash) != appeared_hashes.end() ||
+          appeared_hashes.find(white_hash) != appeared_hashes.end();
+
+      // Fully compare the arrangement only if the hash matches an ancestor node
+      if (!repeated && ancestor_hashes.count(black_hash.getHash()) != 0) {
+        repeated = _isRepeatedBoard(black_hash) || _isRepeatedBoard(white_hash);
+      }
+
+      // Do not register candidate moves that lead to an existing arrangement
+      if (repeated) {
         continue;
       }
 
       filtered_policies.push_back(policy);
     }
 
-    // After filtering superko moves,
-    // check whether any non-pass candidates remain
+    // Check whether any non-pass candidates exist
     bool has_move = std::any_of(
         filtered_policies.begin(), filtered_policies.end(),
         [](const auto& policy) { return !policy.first.isPass(); });
 
-    // For a root position with at least two consecutive passes,
-    // resume searching only if on-board candidates remain
-    bool can_expand = _passed < 2 || has_move;
-
-    // Outside Japanese rules, exclude pass when on-board candidates remain
-    bool exclude_pass = getRule() != RULE_JP && has_move;
-    float total_probability = 0.0f;
-    int32_t policy_count = 0;
-
-    for (const auto& policy : filtered_policies) {
-      if (!can_expand || (exclude_pass && policy.first.isPass())) {
-        continue;
-      }
-
-      total_probability += policy.second;
-      policy_count++;
+    // Exclude passes if on-board candidates exist under rules other than Japanese
+    if (getRule() != RULE_JP && has_move) {
+      std::erase_if(filtered_policies, [](const auto& policy) {
+        return policy.first.isPass();
+      });
     }
 
-    // Normalize the remaining candidate probabilities
-    bool can_normalize =
-        std::isfinite(total_probability) && total_probability > 0.0f;
-    float default_probability =
-        policy_count > 0 ? 1.0f / static_cast<float>(policy_count) : 0.0f;
+    // Compute move probabilities only if candidates remain
+    if (filtered_policies.size() > 0) {
+      // Compute the sum of the candidate move probabilities
+      // Tiny smoothing normalizes to a uniform distribution without branching if all are 0
+      constexpr float PROBABILITY_SMOOTHING = std::numeric_limits<float>::min();
+      float total_probability =
+          PROBABILITY_SMOOTHING * static_cast<float>(filtered_policies.size());
 
-    for (const auto& policy : filtered_policies) {
-      if (!can_expand || (exclude_pass && policy.first.isPass())) {
-        continue;
+      for (const auto& policy : filtered_policies) {
+        total_probability += policy.second;
       }
 
-      float probability = can_normalize
-                              ? policy.second / total_probability
-                              : default_probability;
+      // Normalize and register the candidate move probabilities
+      for (const auto& policy : filtered_policies) {
+        float probability =
+            (policy.second + PROBABILITY_SMOOTHING) / total_probability;
 
-      _policies.emplace_back(policy.first, probability);
+        _policies.emplace_back(policy.first, probability);
+      }
     }
   }
 
-  // Mark as evaluated
+  // Mark as evaluated only after all results are stored
   _evaluating = false;
-  _evaluated = true;
+  _evaluated.store(true, std::memory_order_release);
 
   // Notify threads waiting for evaluation to complete
   _condition.notify_all();
@@ -271,25 +347,7 @@ void MctsNode::setAsRootNode() {
 
   // Reevaluate an evaluated node with no candidates as a root position
   if (_evaluated && _policies.empty()) {
-    // Return child nodes to the node pool
-    for (const auto& child : _children) {
-      _manager->releaseTree(child.second);
-    }
-
-    // Reset the node while preserving the board and information needed to change roots
-    Move move = _move;
-    float komi = _komi;
-    int32_t captured = _captured;
-    int32_t passed = _passed;
-    std::set<BoardHash> appeared_board_hashes = _appearedBoardHashes;
-
-    _resetNode();
-    _move = move;
-    _komi = komi;
-    _captured = captured;
-    _passed = passed;
-    _probability = 1.0f;
-    _appearedBoardHashes = appeared_board_hashes;
+    ResetSearchState();
   }
 }
 
@@ -304,7 +362,24 @@ void MctsNode::copyAppearedBoardHashes(const MctsNode* oldRootNode) {
   _appearedBoardHashes = oldRootNode->_appearedBoardHashes;
 
   // Add the previous root position to the history
-  _appearedBoardHashes.insert(BoardHash(&oldRootNode->_board));
+  _appearedBoardHashes.insert(BoardHash(&oldRootNode->_board, oldRootNode->getNextColor()));
+}
+
+/**
+ * Checks whether the arrangement appears in this node, its ancestors or past positions.
+ * @param board const Board*: Board to compare (the turn is not compared)
+ * @return bool: True if a position with the same arrangement exists
+ * @throws std::invalid_argument If the board is nullptr
+ */
+bool MctsNode::isRepeatedBoard(const Board* board) {
+  if (board == nullptr) {
+    throw std::invalid_argument("Board must not be null.");
+  }
+
+  // Search both turns using the existing history check without conflicting with evaluation
+  std::shared_lock<std::shared_mutex> lock(_mutex);
+  return _isRepeatedBoard(BoardHash(board, COLOR_BLACK)) ||
+         _isRepeatedBoard(BoardHash(board, COLOR_WHITE));
 }
 
 /**
@@ -312,8 +387,8 @@ void MctsNode::copyAppearedBoardHashes(const MctsNode* oldRootNode) {
  * @return True if evaluated
  */
 bool MctsNode::isEvaluated() {
-  std::shared_lock<std::shared_mutex> lock(_mutex);
-  return _evaluated;
+  // Read without locking so the update thread does not wait for searching nodes
+  return _evaluated.load(std::memory_order_acquire);
 }
 
 /**
@@ -321,8 +396,7 @@ bool MctsNode::isEvaluated() {
  * @return Board evaluation value
  */
 float MctsNode::getNodeValue() {
-  std::shared_lock<std::shared_mutex> lock(_mutex);
-  return _nodeValue;
+  return _nodeValue.load(std::memory_order_relaxed);
 }
 
 /**
@@ -330,16 +404,24 @@ float MctsNode::getNodeValue() {
  * @return Predicted score difference of the board
  */
 float MctsNode::getNodeScore() {
-  std::shared_lock<std::shared_mutex> lock(_mutex);
-  return _nodeScore;
+  return _nodeScore.load(std::memory_order_relaxed);
 }
 
 /**
- * Sets the color of the previously played stone.
+ * Changes the previous color of a stopped root and discards results for the old turn.
  * @param color Color of the previously played stone
+ * @throws std::invalid_argument If the color is not black/white or the node is not the root
  */
 void MctsNode::setPreviousColor(int32_t color) {
   std::unique_lock<std::shared_mutex> lock(_mutex);
+
+  // Validate the color and the target node before changing the game state
+  if ((color != COLOR_BLACK && color != COLOR_WHITE) || _parent != nullptr) {
+    throw std::invalid_argument("Color change requires a root node and a valid color.");
+  }
+
+  // Set only the previous color to search the specified turn without playing a move
+  ResetSearchState();
   _move = Move(_move.getX(), _move.getY(), color);
 }
 
@@ -412,7 +494,7 @@ std::vector<MctsNode*> MctsNode::getChildren() {
  * @return Parent node
  */
 MctsNode* MctsNode::getParent() {
-  std::shared_lock<std::shared_mutex> lock(_mutex);
+  // The parent is set before the node joins the tree and only changes while search is stopped
   return _parent;
 }
 
@@ -524,22 +606,30 @@ float MctsNode::getMctsValueLCB() {
  */
 std::pair<bool, float> MctsNode::getPriorityByPUCB(
     int32_t totalVisits, int32_t childrenSize) {
-  std::shared_lock<std::shared_mutex> lock(_mutex);
+  // Compute the shared terms from the parent's visits and the number of children
+  PucbTerms terms = calculatePucbTerms(_manager->getParameter(), totalVisits, childrenSize);
 
+  return _getPriorityByPUCB(terms.cPucb, terms.sqrtTotalVisits, terms.minVisits);
+}
+
+/**
+ * Returns this node's PUCB priority using the common terms computed by the parent node.
+ * @param cPucb Coefficient of the PUCB exploration term
+ * @param sqrtTotalVisits Square root of the parent node's total visits
+ * @param minVisits Minimum visits (the condition holds if visits are below this value)
+ * @return Pair of whether the minimum visits condition holds and the PUCB priority
+ */
+std::pair<bool, float> MctsNode::_getPriorityByPUCB(
+    float cPucb, float sqrtTotalVisits, float minVisits) {
+  // Called while the parent is locked, so compute without locking the child
+  // Move and prior probability are set before joining the tree and change only when stopped
   int32_t visits = _mctsSelects.load(std::memory_order_relaxed);
-  float pucb_constant_base = _manager->getParameter().getPucbConstantBase();
-  float pucb_constant_init = _manager->getParameter().getPucbConstantInit();
-  float pucb_min_visits_rate = _manager->getParameter().getPucbMinVisitsRate();
 
   // Add the Policy-based search bonus to the evaluation value from the current player's perspective
   float value = _mctsValue.getValue(_nodeValue) * _move.getColor();
-  float c_pucb_inc = std::log((1 + totalVisits + pucb_constant_base) / pucb_constant_base);
-  float c_pucb = pucb_constant_init * (1.0f + c_pucb_inc);
-  float ucb = _probability * std::sqrt(static_cast<float>(totalVisits)) / (1 + visits);
-  float avg_visits = static_cast<float>(totalVisits) / static_cast<float>(childrenSize);
-  float min_visits = avg_visits * pucb_min_visits_rate;
+  float ucb = _probability * sqrtTotalVisits / (1 + visits);
 
-  return std::make_pair(static_cast<float>(visits) < min_visits, value + c_pucb * ucb);
+  return std::make_pair(static_cast<float>(visits) < minVisits, value + cPucb * ucb);
 }
 
 /**
@@ -634,6 +724,7 @@ void MctsNode::_resetNode() {
   _evaluated = false;
   _nodeValue = 0.0f;
   _nodeScore = 0.0f;
+  _territories.fill(0.0f);
   _policies.clear();
 
   _parent = nullptr;
@@ -648,6 +739,34 @@ void MctsNode::_resetNode() {
 
   _waitingPolicies = std::queue<MctsPolicy>();
   _waitingMoves.clear();
+}
+
+/**
+ * Resets the search results while keeping the game state.
+ * The caller must lock the node and have stopped searching and updating.
+ * @return void No return value
+ */
+void MctsNode::ResetSearchState() {
+  // Save the game state that is not reset (the board itself is not changed by _resetNode)
+  Move move = _move;
+  float komi = _komi;
+  int32_t captured = _captured;
+  int32_t passed = _passed;
+  std::set<BoardHash> appeared_board_hashes = _appearedBoardHashes;
+
+  // Return the subtrees to the node pool before clearing the child references
+  for (const auto& child : _children) {
+    _manager->releaseTree(child.second);
+  }
+
+  // Clear evaluations, visits, candidates, etc. and restore the game state
+  _resetNode();
+  _move = move;
+  _komi = komi;
+  _captured = captured;
+  _passed = passed;
+  _probability = 1.0f;
+  _appearedBoardHashes.swap(appeared_board_hashes);
 }
 
 /**
@@ -686,25 +805,19 @@ float MctsNode::_getChildKomi(const Move& move) const {
 }
 
 /**
- * Return true if the specified board violates superko.
- * @param board Board to check
- * @return True if the board violates superko
+ * Checks whether the arrangement and turn match this node, an ancestor or a pre-root position.
+ * @param boardHash Hash key of the arrangement and next turn to check
+ * @return True if the position is repeated
  */
-bool MctsNode::_isSuperkoBoard(const Board* board) const {
-  // Skip the check when superko is disabled
-  if (!getSuperko()) {
-    return false;
-  }
-
-  BoardHash board_hash(board);
+bool MctsNode::_isRepeatedBoard(const BoardHash& boardHash) const {
+  // Compare the arrangement and next turn of this node and its ancestors on the path
   const MctsNode* current_node = this;
   const MctsNode* root_node = nullptr;
 
-  // Compare the board against ancestors on the search path
   while (current_node != nullptr) {
-    BoardHash appeared_hash(&current_node->_board);
+    BoardHash appeared_hash(&current_node->_board, current_node->getNextColor());
 
-    if (!(board_hash < appeared_hash) && !(appeared_hash < board_hash)) {
+    if (!(boardHash < appeared_hash) && !(appeared_hash < boardHash)) {
       return true;
     }
 
@@ -712,10 +825,9 @@ bool MctsNode::_isSuperkoBoard(const Board* board) const {
     current_node = current_node->_parent;
   }
 
-  // Check positions that occurred before the root
-  return root_node != nullptr &&
-         root_node->_appearedBoardHashes.find(board_hash) !=
-             root_node->_appearedBoardHashes.end();
+  // Check arrangements and next turns that appeared before the root node
+  return root_node->_appearedBoardHashes.find(boardHash) !=
+         root_node->_appearedBoardHashes.end();
 }
 
 /**
@@ -787,15 +899,23 @@ MctsNode* MctsNode::_pickupNextNode(bool equally, int32_t width, float temperatu
     int32_t max_priority_type = 0;
     float max_priority = 0.0f;
 
-    // Calculate the temperature parameter
-    float win_chance = _mctsValue.getValue(_nodeValue) * getNextColor() * 0.5f + 0.5f;
-    float temperature_power =
-        win_chance + (1.0f / std::max(temperature, 1e-3f)) * (1 - win_chance);
+    // Compute the temperature parameter
+    // With temperature 1 the exponent is 1, so skip reading the win rate and the power
+    const bool use_temperature = (temperature != 1.0f);
+    float temperature_power = 1.0f;
 
-    // Create a Gumbel noise distribution object
+    if (use_temperature) {
+      float win_chance = _mctsValue.getValue(_nodeValue) * getNextColor() * 0.5f + 0.5f;
+
+      temperature_power = win_chance + (1.0f / temperature) * (1 - win_chance);
+    }
+
+    // Create the Gumbel noise distribution object
     // Do not add noise if the number of child nodes is 4 or fewer
+    // With zero noise the multiplier is always 1, so skip generating random numbers
     float noise_scale = (children_size <= 4) ? 0.0f : noise;
-    std::extreme_value_distribution<float> noise_dist(0.0f, noise_scale);
+    const bool use_noise = (noise_scale > 0.0f);
+    std::extreme_value_distribution<float> noise_dist(0.0f, use_noise ? noise_scale : 1.0f);
 
     // Select the next candidate based on predicted probability, temperature, Gumbel noise, and
     // unexpanded-first priority
@@ -804,11 +924,15 @@ MctsNode* MctsNode::_pickupNextNode(bool equally, int32_t width, float temperatu
       float probability = policy.getProbability();
 
       // Apply the temperature parameter
-      probability = std::pow(probability, temperature_power);
+      if (use_temperature) {
+        probability = std::pow(probability, temperature_power);
+      }
 
       // Add Gumbel noise
-      // Since noise is added to logits, multiply the probability by e^noise
-      probability *= std::exp(noise_dist(random_engine));
+      // Noise is added to logits, so multiply probabilities by e^noise
+      if (use_noise) {
+        probability *= std::exp(noise_dist(random_engine));
+      }
 
       // Calculate the priority
       int32_t priority_type = 1;
@@ -866,7 +990,7 @@ MctsNode* MctsNode::_pickupNextNode(bool equally, int32_t width, float temperatu
 
       node->_resetNode();
       node->_board.copyFrom(&_board);
-      node->_captured = node->_board.play(policy.getMove()).getCaptured();
+      node->_captured = node->_board.PlayUnchecked(policy.getMove()).getCaptured();
       node->_board.updateStatus();
       node->_move = policy.getMove();
       node->_komi = _getChildKomi(policy.getMove());
@@ -884,20 +1008,26 @@ MctsNode* MctsNode::_pickupNextNode(bool equally, int32_t width, float temperatu
     }
   }
 
-  // Build the list of child nodes to search
-  std::vector<std::pair<MctsNode*, float>> children;
-
-  for (std::pair<int32_t, MctsNode*> child : _children) {
-    children.push_back(std::make_pair(
-        child.second, child.second->getMctsValueLCB() * getNextColor()));
-  }
-
-  if (children.empty()) {
+  // Return this node if it has no child nodes
+  if (_children.empty()) {
     return this;
   }
 
-  // If a search width is specified, limit the number of child nodes to search
-  if (width > 0 && children.size() > static_cast<size_t>(width)) {
+  // Build the list of child nodes to search
+  // Compute the value LCB only when the search width limits the child nodes
+  const bool limit_width = (width > 0 && _children.size() > static_cast<size_t>(width));
+  std::vector<std::pair<MctsNode*, float>> children;
+
+  children.reserve(_children.size());
+
+  for (std::pair<int32_t, MctsNode*> child : _children) {
+    float lcb = limit_width ? child.second->getMctsValueLCB() * getNextColor() : 0.0f;
+
+    children.push_back(std::make_pair(child.second, lcb));
+  }
+
+  // Limit the number of child nodes to search if a search width is specified
+  if (limit_width) {
     std::sort(children.begin(), children.end(), [](auto a, auto b) {
       return a.second > b.second;
     });
@@ -910,6 +1040,10 @@ MctsNode* MctsNode::_pickupNextNode(bool equally, int32_t width, float temperatu
   int32_t max_priority_type = -1;
   float max_priority = -std::numeric_limits<float>::infinity();
   MctsNode* max_node = children[0].first;
+
+  // Compute the PUCB terms shared among children only once in the parent node
+  PucbTerms terms = calculatePucbTerms(
+      _manager->getParameter(), total_visits, static_cast<int32_t>(_children.size()));
 
   for (std::pair<MctsNode*, float> child : children) {
     int32_t priority_type = 0;
@@ -924,8 +1058,8 @@ MctsNode* MctsNode::_pickupNextNode(bool equally, int32_t width, float temperatu
     }
     // Otherwise, calculate priority based on PUCB
     else {
-      std::pair<bool, float> pucb_priority = child.first->getPriorityByPUCB(
-          total_visits, static_cast<int32_t>(_children.size()));
+      std::pair<bool, float> pucb_priority = child.first->_getPriorityByPUCB(
+          terms.cPucb, terms.sqrtTotalVisits, terms.minVisits);
 
       priority_type = pucb_priority.first ? 1 : 0;
       priority = pucb_priority.second;

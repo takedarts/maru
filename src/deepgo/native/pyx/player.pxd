@@ -15,16 +15,18 @@ cdef extern from "cpp/Player.h" namespace "deepgo":
             int32_t width, int32_t height, float komi, int32_t rule, bool superko,
             float pucbConstantInit, float pucbConstantBase,
             float pucbMinVisitsRate) except +
-        void initialize()
+        void initialize(const Board* board, int32_t color) except + nogil
         void play(Move move) except + nogil
         int32_t getCaptured(int32_t color)
         Candidate getPassCandidate() nogil
         void getPredictedTerritories(float* territories) nogil
         float getPredictedScore() nogil
         void startEvaluation(
-            bool equally, int32_t candidateWidth, float temperature, float noise) nogil
-        void waitEvaluation(int32_t visits, float timeout, bool stop) nogil
+            int32_t color, bool equally, int32_t candidateWidth,
+            float temperature, float noise) except + nogil
+        void waitEvaluation(int32_t visits, float timeout, bool stop) except + nogil
         vector[Candidate] getCandidates() nogil
         int32_t getColor()
+        bool isRepeatedBoard(const Board* board) except + nogil
         void copyBoardTo(Board* board)
         string toString()

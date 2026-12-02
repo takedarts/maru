@@ -63,3 +63,8 @@ if( USE_TORCH_TENSORRT )
   target_link_options( modules PRIVATE "-Wl,--no-as-needed")
   target_compile_definitions( modules PRIVATE USE_TORCH_TENSORRT )
 endif()
+
+# When libtorch supports CUDA, enable CUDA Graphs in the inference model.
+if( CAFFE2_USE_CUDA )
+  target_compile_definitions( modules PRIVATE USE_TORCH_CUDA )
+endif()

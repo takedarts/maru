@@ -33,9 +33,6 @@ class InferenceHash {
   /** Stone arrangement on the board. */
   BoardHash _boardHash;
 
-  /** Color of the next stone to play. */
-  int32_t _color;
-
   /** Ko position active for the player to move. */
   int32_t _koIndex;
 

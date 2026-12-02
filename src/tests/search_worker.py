@@ -52,9 +52,14 @@ def check_search(path: Path) -> None:
         check.assertEqual(np.count_nonzero(player.get_board().get_colors()), 0)
 
     # Check score perspective and aggregation using a single search branch.
+    # The asynchronous search may select one extra node before it observes the stop,
+    # so compare the aggregated score that corresponds to the child's visit count.
     player = Player(processor, width=3, height=3, komi=0.5)
-    check.assertAlmostEqual(player.evaluate(2, width=1)[0].score, -6.0, places=4)
-    check.assertAlmostEqual(player.evaluate(3, width=1)[0].score, 0.0, places=4)
+    expected_scores = {1: -6.0, 2: 0.0, 3: 2.0}
+    for target in (2, 3):
+        candidate = player.evaluate(target, width=1)[0]
+        check.assertIn(candidate.visits, (target - 1, target))
+        check.assertAlmostEqual(candidate.score, expected_scores[candidate.visits], places=4)
     check.assertAlmostEqual(player.get_predicted_score(), 6.0, places=4)
     player.play((0, 0))
     check.assertAlmostEqual(player.get_predicted_score(), -6.0, places=4)
@@ -99,6 +104,18 @@ def check_search(path: Path) -> None:
         player.initialize()
     check.assertEqual(player.get_captured(COLOR_BLACK), 0)
     check.assertEqual(player.get_captured(COLOR_WHITE), 0)
+
+    # An initial board and turn can be restored without replaying moves.
+    player = Player(processor, width=5, height=5)
+    board = player.get_board()
+    board.play((2, 2), COLOR_BLACK)
+    player.initialize(board, COLOR_WHITE)
+    check.assertEqual(player.get_color(), COLOR_WHITE)
+    check.assertEqual(player.get_board().get_color((2, 2)), COLOR_BLACK)
+    candidates = player.evaluate(4, timelimit=2)
+    check.assertTrue(all(candidate.color == COLOR_WHITE for candidate in candidates))
+    with check.assertRaises(ValueError):
+        player.initialize(board, 0)
 
 
 if __name__ == '__main__':

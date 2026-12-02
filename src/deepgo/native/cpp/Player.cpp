@@ -1,25 +1,28 @@
 #include "Player.h"
 
 #include <algorithm>
-#include <cassert>
+#include <cmath>
 #include <iomanip>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 
 namespace deepgo {
 
 /**
  * Creates a player object.
  * @param processor Object that executes inference
- * @param threads Number of threads
- * @param maxVisits Maximum number of visits
+ * @param threads Number of threads (less than 1 becomes 1)
+ * @param maxVisits Maximum number of visits (less than 1 becomes 1)
  * @param width Board width
  * @param height Board height
  * @param komi Komi value
  * @param rule Win/loss determination rule
  * @param superko True if the superko rule is applied
- * @param pucbConstantInit Initial value of the constant multiplied by the PUCB confidence bound
- * @param pucbConstantBase Incremental value of the constant multiplied by the PUCB confidence bound
- * @param pucbMinVisitsRate Minimum child visit ratio prioritized by PUCB
+ * @param pucbConstantInit Initial PUCB constant (negative becomes 0; non-finite rejected)
+ * @param pucbConstantBase PUCB constant base (0 or less becomes 1; non-finite rejected)
+ * @param pucbMinVisitsRate Minimum visits rate (negative becomes 0; non-finite rejected)
+ * @throws std::invalid_argument If settings, the processor or the pending limit is invalid
  */
 Player::Player(
     InferenceProcessor* processor, int32_t threads, int32_t maxVisits,
@@ -37,9 +40,10 @@ Player::Player(
       _nodeManager(MctsParameter(
           width, height, komi, rule, superko, pucbConstantInit, pucbConstantBase,
           pucbMinVisitsRate)),
-      _root(_nodeManager.createNode()),
+      _root(nullptr),
       _captureds({0, 0}),
-      _searchMaxVisits(maxVisits),
+      _searchMaxVisits(std::max(maxVisits, 1)),
+      _maxEvaluatingSize(0),
       _searchEqually(false),
       _searchCandidateWidth(0),
       _searchTemperature(1.0f),
@@ -50,10 +54,50 @@ Player::Player(
       _terminated(false),
       _canceled(false),
       _evaluatingNodes(),
-      _updatingNodes(0) {
+      _updatingNodes(0),
+      _pendingCallbacks(0) {
+  // Ensure the inference processor is specified before creating the root and searching
+  if (processor == nullptr) {
+    throw std::invalid_argument("processor must not be null.");
+  }
+
+  // Compute batch size * inference threads with a wider type to avoid overflow
+  const int64_t evaluating_size =
+      static_cast<int64_t>(processor->getBatchSize()) * processor->getThreadSize();
+
+  // Ensure 5x the pending evaluation limit fits in the 32-bit integer storage
+  if (evaluating_size > std::numeric_limits<int32_t>::max() / 5) {
+    throw std::invalid_argument("Evaluation queue size exceeds int32 range.");
+  }
+
+  // Store the validated pending evaluation limit so the search need not recheck it
+  _maxEvaluatingSize = static_cast<int32_t>(evaluating_size * 5);
+
+  // Create the root node for the initial position and initialize it as an empty board
+  _root = _nodeManager.createNode();
   _root->initialize();
+
+  // Start the search thread after the root and search conditions are ready
   _searchThread = std::thread(&Player::_runSearch, this);
-  _updateThread = std::thread(&Player::_runUpdate, this);
+
+  try {
+    // Start the thread that updates statistics of evaluated nodes
+    _updateThread = std::thread(&Player::_runUpdate, this);
+  } catch (...) {
+    // If the update thread fails to start, join the already started search thread
+    {
+      // Set the termination request in sync with the search thread
+      std::lock_guard<std::mutex> lock(_mutex);
+      _terminated = true;
+    }
+
+    // Wake the waiting search thread and wait until it finishes
+    _searchCondition.notify_one();
+    _searchThread.join();
+
+    // Propagate the cause of the thread start failure to the caller
+    throw;
+  }
 }
 
 /**
@@ -74,8 +118,27 @@ Player::~Player() {
 
 /**
  * Initializes the state of the player object.
+ * @param board Initial board to copy from; an empty board if nullptr
+ * @param color Color of the initial turn
+ * @throws std::invalid_argument If the board size or the turn color is invalid
  */
-void Player::initialize() {
+void Player::initialize(const Board* board, int32_t color) {
+  // Invalid input must not change the ongoing search or the current game state
+  const auto& parameter = _nodeManager.getParameter();
+
+  // Only black or white is allowed as the initial turn
+  if (color != COLOR_BLACK && color != COLOR_WHITE) {
+    throw std::invalid_argument("Invalid initial color.");
+  }
+
+  // If an initial board is given, ensure it matches the player's board size
+  if (board != nullptr &&
+      (board->getWidth() != parameter.getWidth() ||
+       board->getHeight() != parameter.getHeight())) {
+    throw std::invalid_argument("Initial board size does not match player size.");
+  }
+
+  // Process exclusively from other game operations since the root and search state change
   std::unique_lock<std::mutex> lock(_mutex);
 
   // Pause the search thread
@@ -85,13 +148,43 @@ void Player::initialize() {
     return _isSearchIdle();
   });
 
-  // Save the current search tree and create a new root for the initial position
-  MctsNode* old_root = _root;
+  // Keep the old root until initialization completes; do not leave search paused on failure
+  MctsNode* new_root = nullptr;
 
-  _root = _nodeManager.createNode();
-  _root->initialize();
+  try {
+    // Allocate a node for the new initial position before replacing the old root
+    new_root = _nodeManager.createNode();
+
+    if (board != nullptr) {
+      // Copy the board and set the previous color opposite to the turn for a history-free root
+      new_root->initialize(board, -1, -1, OPPOSITE(color), 0);
+    } else {
+      // Without a board, first create an empty initial position with black to play
+      new_root->initialize();
+
+      // Only if white is specified, switch the turn without playing a move
+      if (color != COLOR_BLACK) {
+        new_root->setPreviousColor(OPPOSITE(color));
+      }
+    }
+  } catch (...) {
+    // Release the allocated new root and keep the existing root and game state
+    if (new_root != nullptr) {
+      _nodeManager.releaseTree(new_root);
+    }
+
+    // Clear the pause and cancel flags and notify the search thread
+    _paused = false;
+    _canceled.store(false, std::memory_order_release);
+    _searchCondition.notify_one();
+
+    // Propagate the cause of the initialization failure to the caller
+    throw;
+  }
 
   // Return the old search tree to the node pool so it can be reused
+  MctsNode* old_root = _root;
+  _root = new_root;
   _nodeManager.releaseTree(old_root);
 
   // Reset the captured stone counts
@@ -206,10 +299,8 @@ void Player::getPredictedTerritories(float* territories) {
   _evaluateNode(_root);
 
   // Copy the root's predicted territories with settled territories applied
-  const std::array<float, MODEL_TERRITORY_SIZE> predicted_territories =
-      _root->getTerritories();
-  std::copy(
-      predicted_territories.begin(), predicted_territories.end(), territories);
+  const std::array<float, MODEL_TERRITORY_SIZE> predicted_territories = _root->getTerritories();
+  std::copy(predicted_territories.begin(), predicted_territories.end(), territories);
 
   // Resume the search thread
   _paused = false;
@@ -247,14 +338,30 @@ float Player::getPredictedScore() {
 }
 
 /**
- * Starts board evaluation.
- * @param equally true to distribute search counts equally
- * @param width Search width for candidate moves
- * @param temperature Temperature parameter for search
- * @param noise Strength of Gumbel noise
+ * Starts the board evaluation.
+ * @param color Turn to search (the current turn if COLOR_EMPTY)
+ * @param equally True to distribute visits equally
+ * @param width Search width of candidate moves
+ * @param temperature Temperature parameter of the search
+ * @param noise Strength of the Gumbel noise
+ * @throws std::invalid_argument If the color is invalid or temperature/noise is non-finite
  */
 void Player::startEvaluation(
-    bool equally, int32_t width, float temperature, float noise) {
+    int32_t color, bool equally, int32_t width, float temperature, float noise) {
+  // An invalid color must not touch the ongoing search or the game state
+  if (color != COLOR_EMPTY && color != COLOR_BLACK && color != COLOR_WHITE) {
+    throw std::invalid_argument("Invalid search color.");
+  }
+
+  // Validate and adjust the search conditions once on entry
+  if (!std::isfinite(temperature) || !std::isfinite(noise)) {
+    throw std::invalid_argument("Search temperature and noise must be finite.");
+  }
+  temperature = std::max(temperature, 1e-3f);
+  noise = std::max(noise, 0.0f);
+  width = std::max(width, 0);
+
+  // Acquire the lock for synchronization
   std::unique_lock<std::mutex> lock(_mutex);
 
   // Pause the running search to update all search conditions at once
@@ -264,14 +371,26 @@ void Player::startEvaluation(
     return _isSearchIdle();
   });
 
-  // Update the conditions to be used in subsequent searches
-  _searchEqually = equally;
-  _searchCandidateWidth = width;
-  _searchTemperature = temperature;
-  _searchNoise = noise;
+  try {
+    // Keep the accumulated information for re-search if the turn is the same or unspecified
+    if (color != COLOR_EMPTY && color != _root->getNextColor()) {
+      _root->setPreviousColor(OPPOSITE(color));
+    }
 
-  // Set the search thread to active state
-  _stopped = false;
+  // Update the conditions to be used in subsequent searches
+    _searchEqually = equally;
+    _searchCandidateWidth = width;
+    _searchTemperature = temperature;
+    _searchNoise = noise;
+    _stopped = false;
+  } catch (...) {
+    // Stop instead of resuming the search after a failed reset and propagate the exception
+    _stopped = true;
+    _paused = false;
+    _canceled.store(false, std::memory_order_release);
+    _searchCondition.notify_one();
+    throw;
+  }
 
   // Resume the search thread
   _paused = false;
@@ -280,12 +399,19 @@ void Player::startEvaluation(
 }
 
 /**
- * Wait until the specified search conditions are satisfied.
+ * Waits until the specified search conditions are satisfied.
  * @param visits Number of visits
  * @param timelimit Time limit
- * @param stop true to stop the search
+ * @param stop True to stop the search
+ * @throws std::invalid_argument If the time limit is non-finite
  */
 void Player::waitEvaluation(int32_t visits, float timelimit, bool stop) {
+  // Clamp the external wait time to a range that converts safely to milliseconds
+  if (!std::isfinite(timelimit)) {
+    throw std::invalid_argument("timelimit must be finite.");
+  }
+  timelimit = std::clamp(timelimit, 0.0f, 2147482.0f);
+  visits = std::max(visits, 0);
   std::unique_lock<std::mutex> lock(_mutex);
 
   // Wait for the first evaluation
@@ -368,6 +494,18 @@ int32_t Player::getColor() {
 }
 
 /**
+ * Checks whether the arrangement appears in the current position or the game history.
+ * @param board const Board*: Board to compare (turn and superko setting are not compared)
+ * @return bool: True if a position with the same arrangement exists
+ * @throws std::invalid_argument If the board is nullptr
+ */
+bool Player::isRepeatedBoard(const Board* board) {
+  // Prevent root replacement and history updates, and query without changing the search
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _root->isRepeatedBoard(board);
+}
+
+/**
  * Copy the board state to the specified board object.
  * @param board Destination board object
  */
@@ -439,12 +577,15 @@ std::string Player::toString() {
 }
 
 /**
- * Return true when both searching and node updates are idle.
+ * Returns true when both searching and node updates are idle.
+ * Nodes are still referenced by inference threads after being evaluated, so
+ * all inference request callbacks must also have completed.
  * The caller must hold _mutex.
  * @return True when both searching and node updates are idle
  */
 bool Player::_isSearchIdle() const {
-  return _runnings == 0 && _evaluatingNodes.empty() && _updatingNodes == 0;
+  return _runnings == 0 && _evaluatingNodes.empty() && _updatingNodes == 0 &&
+         _pendingCallbacks.load(std::memory_order_relaxed) == 0;
 }
 
 /**
@@ -457,18 +598,23 @@ void Player::_evaluateNode(MctsNode* node) {
     return;
   }
 
-  // To wait for node evaluation to finish,
-  // create a synchronization object and a condition variable
+  // Protect the completion flag update and the wait condition with the same lock
   std::mutex mutex;
   std::condition_variable cv;
-  std::unique_lock<std::mutex> lock(mutex);
+  bool completed = false;
 
-  // Evaluate the node and wait for the inference result to be applied
-  _processor->submit(node, [&cv](MctsNode*) {
+  // Submit outside the lock because a cache hit invokes the callback synchronously
+  _processor->submit(node, [&mutex, &cv, &completed](MctsNode*) {
+    std::lock_guard<std::mutex> lock(mutex);
+    completed = true;
+    // Complete the notification before the waiter destroys the sync objects
     cv.notify_one();
   });
-  cv.wait(lock, [node] {
-    return node->isEvaluated();
+
+  // Detect completion before waiting via a flag to avoid missed notifications
+  std::unique_lock<std::mutex> lock(mutex);
+  cv.wait(lock, [&completed] {
+    return completed;
   });
 }
 
@@ -476,10 +622,6 @@ void Player::_evaluateNode(MctsNode* node) {
  * Launches the search process.
  */
 void Player::_runSearch() {
-  // Calculate the maximum number of evaluating nodes
-  const int32_t max_evaluating_size =
-      _processor->getBatchSize() * _processor->getThreadSize() * 5;
-
   while (true) {
     {
       std::unique_lock<std::mutex> lock(_mutex);
@@ -490,13 +632,13 @@ void Player::_runSearch() {
       // - [Search] Neither termination, stop request, nor pause request is active,
       //   the number of running threads is less than the thread pool size,
       //   the number of evaluating nodes is less than the maximum, and visits are below the maximum
-      _searchCondition.wait(lock, [this, max_evaluating_size]() {
+      _searchCondition.wait(lock, [this]() {
         if (_terminated && _isSearchIdle()) {
           return true;
         } else if (
             !_terminated && !_stopped && !_paused &&
             _runnings < _threadPool.getSize() &&
-            _evaluatingNodes.size() < static_cast<size_t>(max_evaluating_size) &&
+            _evaluatingNodes.size() < static_cast<size_t>(_maxEvaluatingSize) &&
             _root->getVisits() < _searchMaxVisits) {
           return true;
         } else {
@@ -568,16 +710,24 @@ void Player::_runExpand() {
     search_noise = 0.0f;
   }
 
-  // The last call to `node->pickupNextNode()` has updated the visit count
-  // Notify the waiting thread that the visit count has changed
-  _waitCondition.notify_all();
-
   // If not yet evaluated
   if (!node->isEvaluated()) {
-    // Register the node as an evaluation target in the board evaluation inference model
+    // Submit the node to the inference model for board evaluation
+    // Increment the pending count before submission so nothing is freed before the callback
+    _pendingCallbacks.fetch_add(1, std::memory_order_relaxed);
+
     _processor->submit(node, [this](MctsNode*) {
+      // Do everything under the lock since the player may be destroyed after it is released
       std::unique_lock<std::mutex> lock(_mutex);
+
+      _pendingCallbacks.fetch_sub(1, std::memory_order_relaxed);
       _updateCondition.notify_one();
+
+      // If the last callback satisfies the stop condition, also notify the stop waiters
+      if (_isSearchIdle()) {
+        _searchCondition.notify_one();
+        _stopCondition.notify_all();
+      }
     });
   }
 
@@ -586,6 +736,10 @@ void Player::_runExpand() {
     std::unique_lock<std::mutex> lock(_mutex);
     _evaluatingNodes.push(node);
     _updateCondition.notify_one();
+
+    // Notify visit updates by pickupNextNode() under the same lock as the waiters
+    // Prevent notifications from being lost between the check and the wait
+    _waitCondition.notify_all();
   }
 }
 
@@ -643,9 +797,6 @@ void Player::_runUpdate() {
 
     {
       std::unique_lock<std::mutex> lock(_mutex);
-
-      // Check that the update count is at least the amount to subtract
-      assert(_updatingNodes >= static_cast<int32_t>(finished_nodes.size()));
 
       // Record completion of all statistics updates for the retrieved nodes
       _updatingNodes -= static_cast<int32_t>(finished_nodes.size());

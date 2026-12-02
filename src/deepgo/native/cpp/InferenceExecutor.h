@@ -1,14 +1,17 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "Config.h"
 #include "InferenceModel.h"
 #include "InferenceResult.h"
 
@@ -19,6 +22,27 @@ class InferenceProcessor;
 
 using InferenceExecutorCallback =
     std::function<void(MctsNode*, const InferenceResult&)>;
+
+/**
+ * Inference request registered in the inference queue.
+ * Model inputs are created at registration so inference threads only need to copy them.
+ */
+struct InferenceRequest {
+  /**
+   * Node to be evaluated.
+   */
+  MctsNode* node;
+
+  /**
+   * Model inputs created from the position of the node to be evaluated.
+   */
+  std::array<int32_t, MODEL_INPUT_PACK_SIZE> inputs;
+
+  /**
+   * Callback invoked when the inference completes.
+   */
+  InferenceExecutorCallback callback;
+};
 
 /**
  * A class that asynchronously processes inference execution.
@@ -68,44 +92,36 @@ class InferenceExecutor {
 
  private:
   /**
-   * Mutex for synchronization.
-   */
-  std::mutex _mutex;
-
-  /**
    * Inference management object.
    */
   InferenceProcessor* _processor;
 
   /**
-   * Inference model.
+   * Inference model loaded at construction.
    */
-  InferenceModel* _model;
+  std::unique_ptr<InferenceModel> _model;
 
   /**
-   * Model file.
+   * Execution device validated at construction.
    */
-  std::string _file;
+  at::Device _device;
 
   /**
-   * GPU number.
+   * Termination request of this executor (protected by the queue mutex).
    */
-  int32_t _gpu;
-
-  /**
-   * true to use half precision.
-   */
-  bool _fp16;
-
-  /**
-   * true to run deterministically.
-   */
-  bool _deterministic;
+  bool _terminated;
 
   /**
    * Batch size.
    */
   int32_t _batchSize;
+
+  /**
+   * Mutex that manages the right to run the next inference on this device.
+   * Only the thread holding the right takes requests from the queue and keeps it until done.
+   * Not holding requests while waiting for the GPU prevents batches from being split up.
+   */
+  std::mutex _turnMutex;
 
   /**
    * Inference threads.
@@ -116,6 +132,16 @@ class InferenceExecutor {
    * Variable storing the ratio of inference requests included in the batch.
    */
   std::vector<std::atomic<float>> _batchFillRates;
+
+  /**
+   * Input buffers allocated per worker at construction.
+   */
+  std::vector<std::vector<int32_t>> _inputBuffers;
+
+  /**
+   * Output buffers allocated per worker at construction.
+   */
+  std::vector<std::vector<float>> _outputBuffers;
 
   /**
    * Processing executed in the inference thread.

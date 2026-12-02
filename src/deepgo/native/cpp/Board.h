@@ -28,11 +28,14 @@ class Board {
    */
   friend class BoardHash;
 
+  // MCTS applies moves already generated as legal without validation
+  friend class MctsNode;
+
  public:
   /**
-   * Create board object.
-   * @param width Board width
-   * @param height Board height
+   * Creates a board object.
+   * @param width Validated board width (from 2 to the model board size)
+   * @param height Validated board height (from 2 to the model board size)
    */
   Board(int width, int height);
 
@@ -142,7 +145,7 @@ class Board {
    * @param checkSeki true to check for seki
    * @return true if the move is legal
    */
-  bool isEnabled(int32_t x, int32_t y, int32_t color, bool checkSeki);
+  bool isEnabled(int32_t x, int32_t y, int32_t color, bool checkSeki) const;
 
   /**
    * Returns the list of positions where a stone can be placed.
@@ -150,13 +153,20 @@ class Board {
    * @param color Stone color
    * @param checkSeki true to check for seki
    */
-  void getEnableds(int32_t* enableds, int32_t color, bool checkSeki);
+  void getEnableds(int32_t* enableds, int32_t color, bool checkSeki) const;
 
   /**
    * Returns the settled territory data.
    * @param territories Territory data
    */
   void getFixedTerritories(int32_t* territories);
+
+  /**
+   * Returns the settled territory data without modifying the board.
+   * Uses the area information if already computed; otherwise computes it on a temporary copy.
+   * @param territories Territory data
+   */
+  void getFixedTerritories(int32_t* territories) const;
 
   /**
    * Returns the owner data for each coordinate.
@@ -177,6 +187,18 @@ class Board {
    */
   void getInputs(
       int32_t* inputs, int32_t color, float komi, int32_t rule, bool superko);
+
+  /**
+   * Returns the input data for the model without modifying the board.
+   * Uses the ladder information if already computed; otherwise computes it on a temporary copy.
+   * @param inputs Board data to feed into the model
+   * @param color Color of the stone to play
+   * @param komi Komi value
+   * @param rule Win/loss determination rule
+   * @param superko True if the superko rule is applied
+   */
+  void getInputs(
+      int32_t* inputs, int32_t color, float komi, int32_t rule, bool superko) const;
 
   /**
    * Copies the board state.
@@ -285,6 +307,27 @@ class Board {
   void _rebuild(const std::vector<int32_t>& colors);
 
   /**
+   * Applies a move already generated as legal without input validation.
+   * @param move Move that is legal on the current board
+   * @return Result of the move
+   */
+  MoveResult PlayUnchecked(Move move);
+
+  /**
+   * Undoes the internally generated last move result without validation.
+   * @param result Last move result corresponding to the current board
+   */
+  void UndoUnchecked(const MoveResult& result);
+
+  /**
+   * Creates the stone arrangement before the move.
+   * @param result Move result for the current board (position and directions are validated)
+   * @param colors Array of board length that receives the restored stone arrangement
+   * @return Number of restored opponent stones
+   */
+  int32_t RestoreCapturedColors(const MoveResult& result, std::vector<int32_t>& colors) const;
+
+  /**
    * Places a stone at the specified position.
    * Does not merge or remove groups.
    * @param index Position index
@@ -343,7 +386,7 @@ class Board {
    * @param checkSeki true to check for seki
    * @return true if a stone can be placed
    */
-  bool _isEnabled(int32_t index, int32_t color, bool checkSeki);
+  bool _isEnabled(int32_t index, int32_t color, bool checkSeki) const;
 
   /**
    * Returns true if the specified position is subject to seki.
@@ -351,18 +394,18 @@ class Board {
    * @param color Stone color
    * @return true if subject to seki
    */
-  bool _isSeki(int32_t index, int32_t color);
+  bool _isSeki(int32_t index, int32_t color) const;
 
   /**
-   * Returns true if the group created by placing a stone at the specified position would be subject
-   * to seki.
+   * Returns true if the group formed by placing a stone at the position is part of a seki.
    * @param index Position index
    * @param color Stone color
    * @param renIds List of group IDs to check
    * @param spaceIndex Position index of the empty area
-   * @return true if subject to seki
+   * @return True if it is part of a seki
    */
-  bool _isSekiRen(int32_t index, int32_t color, std::set<int32_t>& renIds, int32_t spaceIndex);
+  bool _isSekiRen(
+      int32_t index, int32_t color, std::set<int32_t>& renIds, int32_t spaceIndex) const;
 
   /**
    * Returns true if the area created by placing a stone at the specified position would be subject
@@ -374,23 +417,25 @@ class Board {
    * @return true if subject to seki
    */
   bool _isSekiArea(
-      int32_t index, int32_t color, std::set<int32_t>& renIds, std::set<int32_t>& spacesIndices);
+      int32_t index, int32_t color, std::set<int32_t>& renIds,
+      std::set<int32_t>& spacesIndices) const;
 
   /**
    * Returns true if the specified list of position indices represents nakade.
    * @param positions List of position indices
    * @return true if nakade
    */
-  bool _isNakade(std::set<int32_t>& positions);
+  bool _isNakade(std::set<int32_t>& positions) const;
 
   /**
-   * Returns true if the specified list of position indices is contained in a single area.
+   * Returns true if the specified position indices are contained in a single area.
    * @param positions List of position indices
-   * @param color Color of stones surrounding the area
+   * @param color Color of the stones surrounding the area
    * @param excludedIndex Position index to exclude
-   * @return true if contained in a single area
+   * @return True if contained in a single area
    */
-  bool _isSingleArea(std::set<int32_t>& positions, int32_t color, int32_t excludedIndex);
+  bool _isSingleArea(
+      std::set<int32_t>& positions, int32_t color, int32_t excludedIndex) const;
 
   /**
    * Returns the position index for the specified coordinates.

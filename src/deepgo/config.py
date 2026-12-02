@@ -87,7 +87,7 @@ MODEL_OUTPUT_SIZE = MODEL_VALUE_OFFSET + MODEL_VALUE_SIZE
 # Default board size
 DEFAULT_SIZE = 19
 # Default komi value
-DEFAULT_KOMI = 7.5
+DEFAULT_KOMI = 6.5
 # Default maximum visits for MCTS
 DEFAULT_MAX_VISITS = 1_000_000
 # Initial value applied to PUCB upper confidence bound

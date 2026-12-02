@@ -2,7 +2,6 @@
 
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -75,11 +74,6 @@ class MctsManager {
    * List of unused node objects.
    */
   std::vector<MctsNode*> _poolNodes;
-
-  /**
-   * List of in-use node objects.
-   */
-  std::set<MctsNode*> _usedNodes;
 };
 
 }  // namespace deepgo
