@@ -74,9 +74,8 @@ python src/run.py <model_file>
 
 モデルはMaruの起動時に読み込まれます。
 ExportedProgramを指定した場合は、`--gpus`で指定した先頭のデバイスで、`--batch-size`と`--fp16`の指定に従ってAOTInductorでコンパイルするため、C++コンパイラが必要となり、時間もかかります。
-コンパイルしたPT2パッケージは`~/.cache/deepgo/compiled`（または`$XDG_CACHE_HOME`以下）に保存され、同じモデルと条件では再利用されるため、時間がかかるのは初回の起動だけです。
-キャッシュの保存先は環境変数`DEEPGO_COMPILE_CACHE`で変更でき、空文字を設定するとキャッシュを使用しません。
-キャッシュを使わずに起動のたびのコンパイルを避ける場合は、`src/compile.py`で事前にコンパイルしてください（[PT2パッケージのコンパイル](#pt2パッケージのコンパイル)を参照）。
+コンパイルしたPT2パッケージは保存されないため、起動のたびにコンパイルが行われます。
+起動のたびのコンパイルを避ける場合は、`src/compile.py`で事前にコンパイルしてください（[PT2パッケージのコンパイル](#pt2パッケージのコンパイル)を参照）。
 
 MaruはGTP（Go Text Protocol）を介して操作します。
 以下に簡単な操作例を示します。
@@ -195,7 +194,7 @@ docker run -iq --rm -v .:/workspace takedarts/maru:v8.3-arm /opt/run.sh <model_f
 ```
 
 ### Dockerイメージでのモデルのコンパイル
-ExportedProgram形式のモデル（`.ep`）を指定した場合は、起動するたびにモデルのコンパイルが行われます（コンパイル結果のキャッシュはコンテナの終了とともに削除されます）。
+ExportedProgram形式のモデル（`.ep`）を指定した場合は、起動するたびにモデルのコンパイルが行われます。
 起動のたびにコンパイルしないようにするには、`/opt/compile.sh`を使用して、事前にモデルをPT2パッケージ（`.pt2`）にコンパイルしてください。
 ```
 docker run -iq --rm --gpus all -v .:/workspace takedarts/maru:v8.3-cuda13.2 /opt/compile.sh <ep-file> <pt2-file>

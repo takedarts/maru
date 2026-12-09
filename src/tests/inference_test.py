@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import List
 
 import numpy as np
 
@@ -63,31 +62,29 @@ class InferenceTest(unittest.TestCase):
                     np.testing.assert_allclose(processor.execute(packed), expected, atol=1e-6)
 
     def test_exported_program(self) -> None:
-        '''Compile an ExportedProgram on load and reuse the compile cache; return None.
+        '''Compile an ExportedProgram on load without saving the result; return None.
         Returns:
             None: No return value.
         '''
         with tempfile.TemporaryDirectory() as temporary:
-            # Load an ExportedProgram without the cache, then twice with a temporary cache.
+            # Load an ExportedProgram, which is compiled into a temporary PT2 package.
             path = Path(temporary) / 'probe.ep'
             save_exported_model(path, ProbeModel(0))
             packed = np.stack([Board(9, 9).get_inputs(COLOR_BLACK, 6.5, RULE_CH, False)])
             expected = unpack(packed)[:, :MODEL_OUTPUT_SIZE]
-            cache = Path(temporary) / 'cache'
-            compile_caches: List[bool | Path] = [False, cache, cache]
-            for compile_cache in compile_caches:
-                processor = Processor(
-                    path, [-1], batch_size=2, threads_per_gpu=1, compile_cache=compile_cache)
-                self.assertEqual(processor.metadata['backend'], 'aoti')
-                self.assertEqual(processor.batch_size, 2)
-                np.testing.assert_allclose(processor.execute(packed), expected, atol=1e-6)
-            self.assertEqual(len(list(cache.glob('*.pt2'))), 1)
+            processor = Processor(path, [-1], batch_size=2, threads_per_gpu=1)
+            self.assertEqual(processor.metadata['backend'], 'aoti')
+            self.assertEqual(processor.batch_size, 2)
+            np.testing.assert_allclose(processor.execute(packed), expected, atol=1e-6)
+
+            # The compiled PT2 package is not left next to the ExportedProgram.
+            self.assertEqual(list(Path(temporary).glob('*.pt2')), [])
 
             # Files that are neither an ExportedProgram nor a PT2 package are rejected.
             invalid = Path(temporary) / 'invalid.pt'
             invalid.write_bytes(b'not a model')
             with self.assertRaises(ValueError):
-                Processor(invalid, [-1], compile_cache=False)
+                Processor(invalid, [-1])
 
     def test_search_and_gtp(self) -> None:
         '''Run native lifecycle and GTP checks with a process timeout; return None.
@@ -95,7 +92,7 @@ class InferenceTest(unittest.TestCase):
             None: No return value.
         '''
         with tempfile.TemporaryDirectory() as temporary:
-            # Use a compiled package so run.py does not write to the user's compile cache.
+            # Use a compiled package so run.py does not compile the model at startup.
             path = save_search_model(Path(temporary) / 'search.pt2')
             # A native deadlock or crash must fail instead of blocking the test suite.
             result = subprocess.run(

@@ -93,12 +93,9 @@ python src/run.py <model_file>
 The model is loaded when Maru starts.
 When an ExportedProgram is specified, Maru compiles it with AOTInductor on the first device
 specified by `--gpus`, using the `--batch-size` and `--fp16` options.
-This requires a C++ compiler and takes some time.
-The compiled PT2 package is cached in `~/.cache/deepgo/compiled` (or under `$XDG_CACHE_HOME`)
-and reused for the same model and conditions, so only the first startup takes extra time.
-Set the environment variable `DEEPGO_COMPILE_CACHE` to change the cache directory,
-or set it to an empty string to disable the cache.
-To avoid compiling without the cache, compile the model in advance with `src/compile.py`
+This requires a C++ compiler and takes some time at every startup,
+because the compiled PT2 package is not saved.
+To avoid compiling at every startup, compile the model in advance with `src/compile.py`
 (see [Compiling PT2 Packages](#compiling-pt2-packages)).
 
 Maru is controlled through GTP (Go Text Protocol).
@@ -244,7 +241,7 @@ docker run -iq --rm -v .:/workspace takedarts/maru:v8.3-arm /opt/run.sh <model_f
 ### Compiling the Model with Docker
 
 When a model in the ExportedProgram format (`.ep`) is specified, the model is compiled at every
-startup (the compile cache is removed when the container exits).
+startup.
 To avoid compiling at every startup, compile the model into a PT2 package (`.pt2`) in advance
 with `/opt/compile.sh`.
 

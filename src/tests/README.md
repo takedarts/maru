@@ -13,7 +13,6 @@ Install `mypy` separately for type checks.
 No trained model or GPU is required. `support.py` exports small models as ExportedPrograms
 and compiles them into CPU PT2 packages in temporary directories.
 Inference checks cover all 11,936 decoded input values with fixed-batch splitting and padding.
-The compile cache is only written to temporary directories.
 Native search and GTP run in subprocesses with timeouts to expose hangs and crashes.
 TensorRT tests mock Torch-TensorRT to check GPU selection and option forwarding;
 they do not validate actual TensorRT compilation or inference.

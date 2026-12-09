@@ -5,7 +5,6 @@ from typing import Dict, List
 
 import numpy as np
 
-from .compilecache import get_compiled_model, get_default_cache_path
 from .config import DEFAULT_BATCH_SIZE, DEFAULT_THREADS_PER_GPU
 from .gpu import get_model_format, read_model_metadata
 from .native import NativeInferenceModel, NativeInferenceProcessor
@@ -26,13 +25,12 @@ class Processor(object):
         deterministic: bool = False,
         threads_per_gpu: int = DEFAULT_THREADS_PER_GPU,
         cache_size: int = 0,
-        compile_cache: bool | str | Path = True,
     ) -> None:
         '''Initializes the computation manager object.
         An ExportedProgram (.ep) is compiled on the first device with the default backend
         (AOTInductor) into a PT2 package before loading.
         To use TensorRT, specify a PT2 package created by compile.py --backend tensorrt.
-        Compiled results are cached and reused for the same model and conditions.
+        Compiled results are not saved and are deleted after loading on all devices.
         PT2 packages are loaded with their stored batch size and precision.
         Args:
             model (str | Path): Path of the ExportedProgram or the PT2 package
@@ -42,8 +40,6 @@ class Processor(object):
             deterministic (bool): True to make results reproducible
             threads_per_gpu (int): Number of threads per GPU (less than 1 becomes 1)
             cache_size (int): Cache size of inference results (negative becomes 0)
-            compile_cache (bool | str | Path): Cache directory for compiled results
-                (True for the default directory, False to disable the cache)
         '''
         path = Path(model)
 
@@ -58,17 +54,11 @@ class Processor(object):
         validate_inference_sizes(len(gpus), batch_size, threads_per_gpu)
         model_format = get_model_format(path)
 
-        # Without the cache, delete the temporary PT2 package after loading it on all devices
+        # Delete the temporary PT2 package after loading it on all devices
         with tempfile.TemporaryDirectory(prefix='deepgo_model_') as directory:
+            # For an ExportedProgram, compile it into a PT2 package in the temporary directory
             if model_format == 'ep':
-                cache_directory = self._get_cache_directory(compile_cache)
-
-                if cache_directory is not None:
-                    path = get_compiled_model(
-                        path, cache_directory, gpu=gpus[0], batch_size=batch_size,
-                        fp16=fp16)
-                else:
-                    path = self._compile(path, Path(directory), gpus, batch_size, fp16)
+                path = self._compile(path, Path(directory), gpus, batch_size, fp16)
 
             # Use the batch size and precision stored in the PT2 package
             metadata = read_model_metadata(path)
@@ -88,20 +78,6 @@ class Processor(object):
         self.metadata: Dict[str, str] = metadata
         self.batch_size = package_batch_size
         self.fp16 = package_fp16
-
-    @staticmethod
-    def _get_cache_directory(compile_cache: bool | str | Path) -> Path | None:
-        '''Determines the cache directory for compiled results.
-        Args:
-            compile_cache (bool | str | Path): True for default, False to disable, else a directory
-        Returns:
-            Path | None: Cache directory (None if the cache is not used)
-        '''
-        # For a boolean, use the default directory or disable the cache
-        if isinstance(compile_cache, bool):
-            return get_default_cache_path() if compile_cache else None
-
-        return Path(compile_cache)
 
     @staticmethod
     def _compile(
