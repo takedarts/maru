@@ -131,7 +131,7 @@ class Processor(object):
         package = directory / 'model.pt2'
         LOGGER.info('Compiling an ExportedProgram: %s', path)
         save_compiled_model(
-            path, package, gpu=gpus[0], fp16=fp16, batch_size=batch_size)
+            path, package, backend='aoti', gpu=gpus[0], fp16=fp16, batch_size=batch_size)
 
         return package
 

@@ -55,8 +55,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('input', type=str, help='Path to the input ExportedProgram (.ep).')
     parser.add_argument('output', type=str, help='Path to the output PT2 package.')
     parser.add_argument(
-        '--backend', choices=('auto', 'aoti', 'tensorrt'), default='auto',
-        help='Compilation backend for an ExportedProgram; auto selects aoti (default: auto).')
+        '--backend', choices=('aoti', 'tensorrt'), default='aoti',
+        help='Compilation backend (default: aoti).')
     parser.add_argument(
         '--attention', choices=('auto', 'sdpa', 'flex'), default='auto',
         help='Attention implementation for an ExportedProgram; auto selects flex for aoti '
@@ -84,10 +84,10 @@ def parse_args() -> argparse.Namespace:
     if args.batch_size < 1:
         parser.error('--batch-size must be positive')
 
-    # An explicit AOTI backend cannot be combined with TensorRT-only options
-    if (args.backend == 'aoti'
+    # TensorRT-only options are accepted only when TensorRT is specified
+    if (args.backend != 'tensorrt'
             and (args.no_require_full_compilation or args.truncate_long_and_double)):
-        parser.error('TensorRT compilation options cannot be used with --backend aoti')
+        parser.error('TensorRT compilation options require --backend tensorrt')
 
     return args
 
@@ -168,25 +168,14 @@ def load_tensorrt() -> ModuleType:
         raise ImportError(f'torch_tensorrt is not available: {error}') from error
 
 
-def resolve_backend(backend: str, device: torch.device) -> str:
-    '''Determines the backend to use from the requested backend and the environment.
-    Automatic selection chooses AOTI without checking for TensorRT.
+def check_tensorrt(device: torch.device) -> None:
+    '''Checks that a TensorRT PT2 package can be created on the selected device.
     Args:
-        backend (str): auto, aoti or tensorrt
-        device (torch.device): Device used for conversion
-    Returns:
-        str: Backend actually used (aoti or tensorrt)
+        device (torch.device): Selected device used for conversion
     Raises:
-        ValueError: If the backend name is invalid or the device cannot use TensorRT
-        ImportError: If TensorRT is requested but required features are unavailable
+        ValueError: If the device or the OS does not support TensorRT conversion
+        ImportError: If required features of Torch-TensorRT are unavailable
     '''
-    # Do not import Torch-TensorRT for automatic selection or explicit AOTI
-    if backend in ('auto', 'aoti'):
-        return 'aoti'
-
-    if backend != 'tensorrt':
-        raise ValueError('Expected backend auto/aoti/tensorrt')
-
     # TensorRT can only be used on NVIDIA CUDA GPUs
     if device.type != 'cuda' or torch.version.hip is not None:
         raise ValueError('TensorRT requires an NVIDIA CUDA GPU')
@@ -208,8 +197,6 @@ def resolve_backend(backend: str, device: torch.device) -> str:
     if (not callable(getattr(getattr(tensorrt, 'dynamo', None), 'compile', None))
             or not callable(getattr(tensorrt, 'save', None))):
         raise ImportError('Torch-TensorRT Dynamo compile/save APIs are not available')
-
-    return 'tensorrt'
 
 
 def resolve_attention(attention: str, backend: str, device: torch.device) -> str:
@@ -652,7 +639,7 @@ def save_compiled_model(
     input_path: str | Path,
     output_path: str | Path,
     *,
-    backend: str = 'auto',
+    backend: str = 'aoti',
     attention: str = 'auto',
     gpu: int | None = None,
     fp16: bool = False,
@@ -664,7 +651,7 @@ def save_compiled_model(
     Args:
         input_path (str | Path): Path of the input ExportedProgram (.ep)
         output_path (str | Path): Path of the output PT2 package
-        backend (str): auto for automatic selection, aoti or tensorrt
+        backend (str): aoti or tensorrt
         attention (str): auto for automatic selection, sdpa or flex
         gpu (int | None): -1 for the CPU, a GPU index, or None for automatic selection
         fp16 (bool): True to compile in FP16
@@ -675,6 +662,7 @@ def save_compiled_model(
         Dict[str, str]: Metadata embedded in the PT2 package
     Raises:
         ValueError: If the backend, device or conversion conditions are unsupported
+        ImportError: If TensorRT is specified but required features are unavailable
         FileExistsError: If the output file already exists
         FileNotFoundError: If the input file or the output directory does not exist
     '''
@@ -690,22 +678,27 @@ def save_compiled_model(
         raise FileNotFoundError(source_path)
     elif not destination_path.parent.is_dir():
         raise FileNotFoundError(destination_path.parent)
-    elif batch_size < 1:
-        raise ValueError('Expected a positive batch size')
+    elif backend not in ('aoti', 'tensorrt') or batch_size < 1:
+        raise ValueError('Expected backend aoti/tensorrt and a positive batch size')
 
-    # Fix the device first, then choose the backend and attention implementation
+    # Do not silently ignore TensorRT-only options with a backend other than TensorRT
+    if backend != 'tensorrt' and (not require_full_compilation or truncate_long_and_double):
+        raise ValueError('TensorRT compilation options require backend tensorrt')
+
+    # Fix the device and, when TensorRT is specified, check that it can be used there
+    # Do not fall back to AOTI even if the specified TensorRT is unavailable
     device = resolve_device(gpu)
-    resolved_backend = resolve_backend(backend, device)
-    resolved_attention = resolve_attention(attention, resolved_backend, device)
 
-    # Do not silently ignore TensorRT-only options when using AOTI
-    if resolved_backend == 'aoti' and (not require_full_compilation or truncate_long_and_double):
-        raise ValueError('TensorRT compilation options cannot be used with backend aoti')
+    if backend == 'tensorrt':
+        check_tensorrt(device)
+
+    # Choose the attention implementation from the backend and the device
+    resolved_attention = resolve_attention(attention, backend, device)
 
     # Determine the data type for compilation and log the settings
     dtype = torch.float16 if fp16 else torch.float32
     LOGGER.info('Compile: backend=%s, attention=%s, device=%s, dtype=%s, batch=%d',
-                resolved_backend, resolved_attention, device, dtype, batch_size)
+                backend, resolved_attention, device, dtype, batch_size)
 
     # Apply the GPU selection to input preparation, building and saving
     device_context: Any = (
@@ -726,13 +719,13 @@ def save_compiled_model(
                 resolved_attention = 'sdpa'
 
         metadata = create_metadata(
-            resolved_backend, resolved_attention, device, dtype, batch_size, source_metadata)
+            backend, resolved_attention, device, dtype, batch_size, source_metadata)
 
         # Create the PT2 package in a temporary directory so no work files remain
         with tempfile.TemporaryDirectory(prefix='compile_') as directory:
             staged_path = Path(directory) / 'model.pt2'
 
-            if resolved_backend == 'aoti':
+            if backend == 'aoti':
                 save_aoti_model(staged_path, prepared, metadata)
             else:
                 save_tensorrt_package(

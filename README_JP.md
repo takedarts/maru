@@ -126,7 +126,7 @@ python src/compile.py <ep-file> <pt2-file>
 
 | オプション | 説明 | デフォルト値 |
 |---|---|---|
-| `--backend <S>` | コンパイルのバックエンド（`auto`・`aoti`・`tensorrt`）。`auto`はAOTInductor（`aoti`）を選択 | `auto` |
+| `--backend <S>` | コンパイルのバックエンド（`aoti`（AOTInductor）・`tensorrt`） | `aoti` |
 | `--attention <S>` | 注意機構の実装（`auto`・`sdpa`・`flex`）。`auto`はNVIDIA CUDAのGPUでAOTInductorを使用する場合に`flex`、それ以外では`sdpa`を選択 | `auto` |
 | `--batch-size <N>` | PT2パッケージの固定バッチサイズ | 32 |
 | `--gpu <N>` | コンパイル対象のGPU番号（CPUは`-1`） | CUDA/ROCmのGPU 0、MPSのGPU 0、CPUの順 |

@@ -31,6 +31,9 @@ CACHE_ENVIRONMENT_NAME = 'DEEPGO_COMPILE_CACHE'
 SRC_PATH = Path(__file__).resolve().parent.parent
 COMPILER_SOURCES = (SRC_PATH / 'compile.py', SRC_PATH / 'deepgo' / 'flexattention.py')
 
+# Backend used for compilation at run time
+COMPILE_BACKEND = 'aoti'
+
 
 def get_default_cache_path() -> Path | None:
     '''Returns the default cache directory.
@@ -189,9 +192,8 @@ def get_compiled_model(
             'compile.py is required to load an ExportedProgram; '
             'run from the src directory or use a compiled PT2 package') from error
 
-    # Resolve the default backend so the key changes if the default changes
-    resolved_backend = compiler.resolve_backend('auto', compiler.resolve_device(gpu))
-    key = get_cache_key(path, gpu, batch_size, fp16, resolved_backend)
+    # Compilation at run time always uses AOTI, and the backend is included in the key
+    key = get_cache_key(path, gpu, batch_size, fp16, COMPILE_BACKEND)
     package = cache_directory / f'{key}.pt2'
 
     # If cached, validate the metadata and update the last use time
@@ -213,7 +215,8 @@ def get_compiled_model(
     with tempfile.TemporaryDirectory(prefix='.staging_', dir=cache_directory) as directory:
         staged = Path(directory) / 'model.pt2'
         compiler.save_compiled_model(
-            path, staged, backend=resolved_backend, gpu=gpu, fp16=fp16, batch_size=batch_size)
+            path, staged, backend=COMPILE_BACKEND, gpu=gpu, fp16=fp16,
+            batch_size=batch_size)
 
         # Replacing a package saved first by another process is fine; the content is the same
         os.replace(staged, package)

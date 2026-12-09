@@ -154,7 +154,7 @@ The following options are available.
 
 | Option | Description | Default |
 |---|---|---|
-| `--backend <S>` | Compilation backend: `auto`, `aoti`, or `tensorrt`; `auto` selects AOTInductor (`aoti`) | `auto` |
+| `--backend <S>` | Compilation backend: `aoti` (AOTInductor) or `tensorrt` | `aoti` |
 | `--attention <S>` | Attention implementation: `auto`, `sdpa`, or `flex`; `auto` selects `flex` for AOTInductor on NVIDIA CUDA GPUs and `sdpa` otherwise | `auto` |
 | `--batch-size <N>` | Fixed batch size of the PT2 package | 32 |
 | `--gpu <N>` | GPU ID to compile for; use `-1` for CPU | CUDA/ROCm GPU 0, MPS GPU 0, then CPU |
